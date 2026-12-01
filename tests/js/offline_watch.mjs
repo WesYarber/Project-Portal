@@ -354,4 +354,29 @@ const out = {};
   out.staleMisses = snap();
 }
 
+// --- 9. Every probe hangs for a while: one in flight, never a pile ---------
+{
+  world = makeWorld();
+  load().watchForOffline();
+  await settle();
+  await advance(6000);
+  await visibility(true);
+  await advance(60000);
+  const resumeAt = world.clock;
+  // Nine seconds of connections that never answer. Each hangs for its 2.5s
+  // timeout, so the misses land at 2.5, 5.5 and 8.5s and the art comes up on
+  // the third; by then the watcher is on its 500ms cadence with a probe hung.
+  world.responder = (rec) => (rec.at - resumeAt < 9000 ? { hang: true } : { ok: true, boot: "boot-A" });
+  await visibility(false);
+  await advance(8700);
+  const whileHanging = snap();
+  await advance(4000);
+  out.hangingProbes = {
+    whileHanging,
+    afterBack: snap(),
+    maxInflight: world.maxInflight,
+    aborted: world.fetches.filter((f) => f.aborted).length,
+  };
+}
+
 process.stdout.write(JSON.stringify(out));

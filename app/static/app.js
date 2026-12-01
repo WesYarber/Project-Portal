@@ -1634,8 +1634,9 @@ function watchForOffline() {
   // portal takes longer than this often enough that the overlay still earns
   // its keep, and the version poller reloads the page on a short one anyway.
   var SHOW_AFTER_MS = 5000;
-  // A probe older than this is a miss. Shorter than IDLE_MS would let two
-  // probes overlap; longer would leave a hung connection counting for nothing.
+  // A probe older than this is a miss. Under IDLE_MS, so an idle tick never
+  // finds the last probe still pending; while probing hard the in-flight
+  // guard below is what keeps a run of hung probes from piling up.
   var PROBE_TIMEOUT_MS = 2500;
   var misses = 0;
   var downSince = 0;

@@ -4162,7 +4162,9 @@ async def api_ping() -> PlainTextResponse:
     home-screen app comes back from the background. Before this, the second
     case reloaded the page too, and worse, showed the OFFLINE art for a server
     that never went anywhere (Wes, 2026-12-01)."""
-    return PlainTextResponse("pong", headers={"X-Portal-Boot": live.BOOT_ID})
+    resp = PlainTextResponse("pong")
+    resp.headers["X-Portal-Boot"] = live.BOOT_ID
+    return resp
 
 
 @app.get("/api/version")

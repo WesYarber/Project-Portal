@@ -132,6 +132,20 @@ def test_a_probe_that_hangs_is_aborted_and_only_one_is_in_flight_at_a_time(ran):
     assert r["atTwoSeconds"]["fetches"] == r["justAfterResume"]["fetches"]
 
 
+def test_a_run_of_hung_probes_never_piles_up(ran):
+    # The case the guard exists for: on the 500ms cadence with every probe
+    # hanging, the old code added a pending request every half second until
+    # the browser ran out of connection slots - and then nothing could answer.
+    h = ran["hangingProbes"]
+    assert h["maxInflight"] == 1
+    assert h["aborted"] >= 2
+    # Nine seconds of it is a real outage as far as the page can tell...
+    assert h["whileHanging"]["overlayHidden"] is False
+    # ...and the same server answering again takes the art down without a reload.
+    assert h["afterBack"]["overlayHidden"] is True
+    assert h["afterBack"]["reloads"] == 0
+
+
 def test_a_resume_into_a_real_outage_still_shows_the_art(ran):
     r = ran["resumeIntoOutage"]
     assert r["early"]["overlayHidden"] is True
