@@ -1627,7 +1627,7 @@ document.addEventListener("submit", function (ev) {
 // connection, and after a resume Safari keeps sending them down the socket it
 // had before the phone slept until it decides that socket is dead - which can
 // take far longer than five seconds, while the server is fine. And a resume
-// was only noticed through `visibilitychange`, which a home-screen app does
+// was only noticed through the page-visibility event, which a home-screen app does
 // not always deliver before its timers run again. So now:
 //  - a resume is ALSO detected from the clock (a tick arriving far later than
 //    its interval means the page was frozen), and from `pageshow`;
@@ -1766,11 +1766,13 @@ function watchForOffline() {
   }
 
   function shown() {
-    if (document.hidden) return;
-    // An overlay already up stays up until a probe settles it.
-    resumed();
-    lastTick = Date.now();
-    tick();
+    // Only on the way back in. An overlay already up stays up until a probe
+    // settles it.
+    if (!document.hidden) {
+      resumed();
+      lastTick = Date.now();
+      tick();
+    }
   }
 
   schedule(IDLE_MS);
