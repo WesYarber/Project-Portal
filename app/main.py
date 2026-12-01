@@ -31,8 +31,8 @@ from app import (
     attachments,
     claudeapp,
     claudelogin,
-    cliupdate,
     climemory,
+    cliupdate,
     config,
     crossproject,
     daycycle,
@@ -44,14 +44,15 @@ from app import (
     fileview,
     headroom,
     hookguard,
-    midrun,
     journalwindow,
     jumpkeys,
+    languard,
     launch,
     limitpause, limits,
     live,
     mediamd,
     memory,
+    midrun,
     modelwatch,
     netinfo,
     nodes,
@@ -3868,9 +3869,16 @@ def _workspace_file(slug: str, path: str) -> Path:
         raise HTTPException(status_code=404, detail="Workspace not found")
     candidate = (workspace / path).resolve()
     try:
-        candidate.relative_to(workspace)
+        relative = candidate.relative_to(workspace)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid path")
+    # Judged on both the path asked for and the file it resolves to, so a
+    # symlink named `notes.txt` pointing at `.env` is refused as well.
+    if languard.is_secret_path(path) or languard.is_secret_path(relative.as_posix()):
+        raise HTTPException(
+            status_code=403,
+            detail="This file holds a credential by its name, so the portal does not serve it",
+        )
     if not candidate.exists() or not candidate.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     return candidate
@@ -4585,3 +4593,9 @@ async def api_run_log(run_id: int, offset: int = 0) -> JSONResponse:
             "events": run["events"] or 0,
         }
     )
+
+
+# The network door, added last so it is the OUTERMOST layer: a request from
+# outside loopback, the tailnet and the docker bridges is refused before any
+# other middleware, mount or route runs. See app/languard.py.
+app.add_middleware(languard.LanGuard)

@@ -98,6 +98,19 @@
 # Leave unset unless you have that problem.
 # render_portal_url = "http://10.0.0.21:8500"
 
+# Who may connect at all. The portal has no login, so by default it answers
+# only this machine itself (loopback and its own addresses), the tailnet
+# (100.64.0.0/10, fd7a:115c:a1e0::/48) and Docker's private 172.16.0.0/12
+# bridges. Every other device, including everything else on your LAN, gets a
+# 403 before any page or download is served. The address judged is the
+# connection's own, never an X-Forwarded-For header.
+#
+# List addresses or networks here to let more in: a render box that reaches the
+# portal over the LAN, or your whole LAN if you have no tailnet. Takes effect at
+# the next restart. `["0.0.0.0/0", "::/0"]` turns the check off entirely.
+# Also settable as PORTAL_ALLOW_FROM="10.0.0.21,192.168.1.0/24".
+# allow_from = ["10.0.0.21"]
+
 # Where a web-push service should complain if this portal misbehaves. RFC 8292
 # makes the claim mandatory, so leaving this unset uses `portal@<host>`, which
 # is well-formed and goes nowhere.

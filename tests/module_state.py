@@ -55,6 +55,8 @@ RESET: tuple[tuple[str, str], ...] = (
     ("app.midrun", "_HOLDS"),
     ("app.inquiry", "_ASKED"),
     ("app.inquiry", "_TASKS"),
+    ("app.languard", "_networks"),
+    ("app.languard", "_refused_logged"),
     ("app.launch", "_last_start"),
     ("app.main", "_BACKGROUND_TASKS"),
     ("app.people", "_WHOIS_CACHE"),

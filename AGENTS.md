@@ -77,6 +77,17 @@ copying the `.db` alone is not a backup** — the recent writes are in the
 
 Credentials live in `secrets/`, also gitignored.
 
+**Only this machine, the tailnet and local containers can connect.** The portal
+has no login, so `app/languard.py` refuses (403) every request whose socket
+peer is not loopback, one of this machine's own addresses, Tailscale
+(`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) or a Docker bridge (`172.16.0.0/12`).
+On a machine without Tailscale that means the LAN is locked out until you list
+it: `allow_from = ["192.168.1.0/24"]` in `portal.toml`, then restart. Ask the
+person before you do; it is the only thing standing between their workspaces'
+secrets and every device on that network. Workspace files named like
+credentials (`.env`, `*.key`, `*.pem`, anything in `.git/`) are never served
+over HTTP, whoever asks.
+
 ## Before you commit anything to a public remote
 
 This repo has a standing guard against republishing somebody's infrastructure,
