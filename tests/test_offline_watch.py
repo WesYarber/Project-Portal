@@ -139,17 +139,48 @@ def test_a_run_of_hung_probes_never_piles_up(ran):
     h = ran["hangingProbes"]
     assert h["maxInflight"] == 1
     assert h["aborted"] >= 2
-    # Nine seconds of it is a real outage as far as the page can tell...
-    assert h["whileHanging"]["overlayHidden"] is False
-    # ...and the same server answering again takes the art down without a reload.
-    assert h["afterBack"]["overlayHidden"] is True
+    # Wes's second report: nineteen seconds of a dead connection after a
+    # resume is the phone, not the portal, and shows nothing at all...
+    assert h["whileHanging"]["overlayShownEver"] is False
+    # ...and the same server answering again leaves the page where it was.
+    assert h["afterBack"]["overlayShownEver"] is False
     assert h["afterBack"]["reloads"] == 0
+    assert h["afterBack"]["armed"] == [3000]
 
 
-def test_a_resume_into_a_real_outage_still_shows_the_art(ran):
+def test_a_resume_into_a_real_outage_still_shows_the_art_after_the_grace(ran):
     r = ran["resumeIntoOutage"]
-    assert r["early"]["overlayHidden"] is True
+    # Eight seconds in: past the five a watched page waits, inside the grace.
+    assert r["early"]["overlayShownEver"] is False
     assert r["later"]["overlayHidden"] is False
+
+
+def test_a_freeze_with_no_visibility_event_is_still_a_resume(ran):
+    # The miss counted just before the freeze is two minutes old on resume;
+    # without the clock-gap check that read as a two-minute outage at once.
+    f = ran["frozenNoEvent"]
+    assert f["whileReconnecting"]["overlayShownEver"] is False
+    assert f["afterBack"]["overlayShownEver"] is False
+    assert f["afterBack"]["reloads"] == 0
+    assert f["afterBack"]["armed"] == [3000]
+
+
+def test_a_page_restored_from_the_back_forward_cache_gets_the_grace(ran):
+    p = ran["pageshow"]
+    # Twelve seconds of misses after a pageshow: inside the grace.
+    assert p["overlayShownEver"] is False
+
+
+def test_a_device_that_reports_itself_offline_never_shows_the_art(ran):
+    d = ran["deviceOffline"]
+    assert d["offline"]["overlayShownEver"] is False
+    assert d["onlineAgain"]["overlayHidden"] is False
+
+
+def test_a_restart_while_the_phone_slept_reloads_without_the_art(ran):
+    r = ran["restartedWhileAsleep"]
+    assert r["overlayShownEver"] is False
+    assert r["reloads"] == 1
 
 
 def test_misses_counted_before_the_page_was_hidden_do_not_carry_over(ran):

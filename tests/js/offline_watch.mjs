@@ -54,6 +54,8 @@ function makeWorld() {
     detail: { textContent: "" },
     overlayShownEver: false,
     listeners: { visibilitychange: [] },
+    windowListeners: { pageshow: [] },
+    onLine: true,
   };
   let hidden = true;
   w.overlay = {
@@ -147,6 +149,14 @@ function stubs() {
           world.reloads += 1;
         },
       },
+      addEventListener(name, fn) {
+        (world.windowListeners[name] || (world.windowListeners[name] = [])).push(fn);
+      },
+    },
+    navigator: {
+      get onLine() {
+        return world.onLine;
+      },
     },
   };
 }
@@ -163,8 +173,9 @@ function load() {
     "clearTimeout",
     "Date",
     "window",
+    "navigator",
     body
-  )(s.document, s.fetch, s.setInterval, s.clearInterval, s.setTimeout, s.clearTimeout, s.Date, s.window);
+  )(s.document, s.fetch, s.setInterval, s.clearInterval, s.setTimeout, s.clearTimeout, s.Date, s.window, s.navigator);
 }
 
 async function settle() {
@@ -321,7 +332,8 @@ const out = {};
   };
 }
 
-// --- 7. Resume with a real outage underneath: the art still comes up --------
+// --- 7. Resume with a real outage underneath: the art comes up, but only
+// after the resume grace - inside it nothing can tell the two apart ---------
 {
   world = makeWorld();
   load().watchForOffline();
@@ -331,9 +343,9 @@ const out = {};
   await advance(60000);
   world.responder = () => ({ fail: true });
   await visibility(false);
-  await advance(2000);
+  await advance(8000);
   const early = snap();
-  await advance(6000);
+  await advance(25000);
   out.resumeIntoOutage = { early, later: snap() };
 }
 
@@ -355,6 +367,8 @@ const out = {};
 }
 
 // --- 9. Every probe hangs for a while: one in flight, never a pile ---------
+// This is the HTTP/2 case Wes still hit: the one connection the page shares
+// is dead after the resume and Safari keeps queueing on it for a long while.
 {
   world = makeWorld();
   load().watchForOffline();
@@ -363,12 +377,9 @@ const out = {};
   await visibility(true);
   await advance(60000);
   const resumeAt = world.clock;
-  // Nine seconds of connections that never answer. Each hangs for its 2.5s
-  // timeout, so the misses land at 2.5, 5.5 and 8.5s and the art comes up on
-  // the third; by then the watcher is on its 500ms cadence with a probe hung.
-  world.responder = (rec) => (rec.at - resumeAt < 9000 ? { hang: true } : { ok: true, boot: "boot-A" });
+  world.responder = (rec) => (rec.at - resumeAt < 20000 ? { hang: true } : { ok: true, boot: "boot-A" });
   await visibility(false);
-  await advance(8700);
+  await advance(19000);
   const whileHanging = snap();
   await advance(4000);
   out.hangingProbes = {
@@ -377,6 +388,71 @@ const out = {};
     maxInflight: world.maxInflight,
     aborted: world.fetches.filter((f) => f.aborted).length,
   };
+}
+
+// --- 10. Frozen with NO visibilitychange: the clock gap is the resume -------
+{
+  world = makeWorld();
+  load().watchForOffline();
+  await settle();
+  await advance(6000);
+  // The OS freezes the page: no event, no timers, the clock just jumps. The
+  // server last failed right as it froze.
+  world.responder = () => ({ fail: true });
+  await advance(3000); // one miss at 9s
+  // Jump two minutes with the timers frozen (move them along without firing).
+  for (const t of world.timers.values()) t.due += 120000;
+  world.clock += 120000;
+  const resumeAt = world.clock;
+  world.responder = (rec) => (rec.at - resumeAt < 15000 ? { fail: true } : { ok: true, boot: "boot-A" });
+  await advance(14000);
+  const whileReconnecting = snap();
+  await advance(3000);
+  out.frozenNoEvent = { whileReconnecting, afterBack: snap() };
+}
+
+// --- 11. Restored from the back/forward cache: pageshow is a resume ---------
+{
+  world = makeWorld();
+  load().watchForOffline();
+  await settle();
+  await advance(6000);
+  world.responder = () => ({ fail: true });
+  world.windowListeners.pageshow.forEach((fn) => fn({ persisted: true }));
+  await settle();
+  await advance(12000);
+  out.pageshow = snap();
+}
+
+// --- 12. The device says it is offline: never the art ----------------------
+{
+  world = makeWorld();
+  world.onLine = false;
+  world.responder = () => ({ fail: true });
+  load().watchForOffline();
+  await settle();
+  await advance(60000);
+  const offline = snap();
+  // And when it comes back on the network but the server is still away,
+  // that IS the server, and the art comes up.
+  world.onLine = true;
+  await advance(2000);
+  out.deviceOffline = { offline, onlineAgain: snap() };
+}
+
+// --- 13. The portal restarted while the phone slept: reload, art or not -----
+{
+  world = makeWorld();
+  load().watchForOffline();
+  await settle();
+  await advance(6000);
+  await visibility(true);
+  await advance(60000);
+  let n = 0;
+  world.responder = () => (n++ < 2 ? { fail: true } : { ok: true, boot: "boot-B" });
+  await visibility(false);
+  await advance(3000);
+  out.restartedWhileAsleep = snap();
 }
 
 process.stdout.write(JSON.stringify(out));
