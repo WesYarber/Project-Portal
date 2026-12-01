@@ -1600,48 +1600,110 @@ document.addEventListener("submit", function (ev) {
 // The portal restarts itself after it modifies its own source. Rather than let
 // the browser show "can't reach this site", detect the gap and hold a page here
 // that reloads as soon as the service answers again.
+//
+// Wes, 2026-12-01, on the iPhone home-screen app: "every time I close it and
+// put it in the background and come back to it, it says that it's offline and
+// shows the offline pop-up, ASCII art, even though I know the server is not
+// offline. When I close it out of background and reopen it, it works fine."
+//
+// Three things about a resumed iOS web app made the old watcher lie:
+//  - the first fetches after a resume fail at once, before the network (and
+//    the Tailscale tunnel) is back up - two misses half a second apart read as
+//    an outage, so the art came up for a server that never went anywhere;
+//  - a fetch issued on a connection the OS put to sleep can hang rather than
+//    fail, and a probe that never settles is a miss nobody counts, so the
+//    overlay could stay up with the detail text frozen until he relaunched;
+//  - the moment a probe did succeed, the page reloaded, because "it answered
+//    after a gap" was taken to mean "it restarted".
+// So: an outage is a server unreachable for SHOW_AFTER_MS of wall clock
+// measured from the first miss AFTER the page was last shown, not a count of
+// quick misses; every probe has a timeout and there is one in flight at a
+// time; and a reload happens only when the server's boot id (X-Portal-Boot on
+// /api/ping) differs from the one this page was rendered under.
 
 function watchForOffline() {
   var overlay = document.getElementById("offline-overlay");
   if (!overlay) return;
   var detail = document.getElementById("offline-detail");
+  var bootMeta = document.querySelector('meta[name="portal-boot"]');
+  var pageBoot = bootMeta ? bootMeta.getAttribute("content") || "" : "";
   var IDLE_MS = 3000;
   var DOWN_MS = 500;
+  // How long the server has to be unreachable before the art is worth showing.
+  // A resumed phone is back on the network well inside this; a restart of the
+  // portal takes longer than this often enough that the overlay still earns
+  // its keep, and the version poller reloads the page on a short one anyway.
+  var SHOW_AFTER_MS = 5000;
+  // A probe older than this is a miss. Shorter than IDLE_MS would let two
+  // probes overlap; longer would leave a hung connection counting for nothing.
+  var PROBE_TIMEOUT_MS = 2500;
   var misses = 0;
   var downSince = 0;
   var wasDown = false;
+  var inflight = false;
   var timer = null;
 
   function tick() {
-    // The heaviest of the lot, and the one the diagnosis missed: this runs on
-    // EVERY page, every 3 seconds, and never stops. An overlay saying the
-    // server is down is worth nothing in a tab nobody is looking at, and the
-    // tab learns the moment it is looked at again (listener below).
+    // This runs on EVERY page, every 3 seconds, and never stops. An overlay
+    // saying the server is down is worth nothing in a tab nobody is looking
+    // at, and the tab learns the moment it is looked at again (listener below).
     if (document.hidden) return;
-    fetch("/api/ping", { cache: "no-store" })
+    // One probe at a time: on a phone coming back from the background the
+    // first probe can hang, and piling a new one on every half second fills
+    // the browser's connection slots with requests that will never answer.
+    if (inflight) return;
+    inflight = true;
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    var cutoff = setTimeout(function () {
+      if (controller) controller.abort();
+    }, PROBE_TIMEOUT_MS);
+    var opts = { cache: "no-store" };
+    if (controller) opts.signal = controller.signal;
+    fetch("/api/ping", opts)
       .then(function (r) {
         if (!r.ok) throw new Error("bad status");
-        // Reload rather than just hiding: the page was rendered by the old
-        // code and may not match what is now running.
-        if (wasDown) window.location.reload();
+        clearTimeout(cutoff);
+        inflight = false;
+        var serverBoot = r.headers && r.headers.get ? r.headers.get("X-Portal-Boot") || "" : "";
+        // Reload only when the server that answered is not the one that
+        // rendered this page: it restarted, and the page may not match the
+        // code now running. A missing header is an older server, and the
+        // old rule (any gap means a restart) is kept for it. A gap with the
+        // same boot id on both ends was the client's network, not the
+        // portal, and the page stays exactly as he left it.
+        if (wasDown && (!serverBoot || !pageBoot || serverBoot !== pageBoot)) {
+          // Stop probing first: a reload on a slow link is not instant, and
+          // another probe landing meanwhile would ask for a second one.
+          if (timer) clearInterval(timer);
+          timer = null;
+          window.location.reload();
+          return;
+        }
         misses = 0;
         downSince = 0;
+        wasDown = false;
         overlay.hidden = true;
         schedule(IDLE_MS);
       })
       .catch(function () {
+        clearTimeout(cutoff);
+        inflight = false;
         misses += 1;
         if (!downSince) downSince = Date.now();
-        // Two misses, not one: a single dropped request during a slow page is
-        // not an outage, and flashing this overlay would be worse than useless.
-        // But start probing hard from the first miss, so the moment the
-        // service comes back we notice in half a second rather than three.
+        // Probe hard from the first miss, so the moment the service comes
+        // back we notice in half a second rather than three.
         schedule(DOWN_MS);
-        if (misses >= 2) {
+        // Two misses, not one: a single dropped request during a slow page is
+        // not an outage. And a stretch of wall clock, not a count: a phone
+        // that just woke up fails its first few probes in a row while its
+        // network comes back, and the art for that would be worse than
+        // useless.
+        var elapsed = Date.now() - downSince;
+        if (misses >= 2 && elapsed >= SHOW_AFTER_MS) {
           overlay.hidden = false;
           wasDown = true;
           if (detail) {
-            var secs = Math.round((Date.now() - downSince) / 1000);
+            var secs = Math.round(elapsed / 1000);
             detail.textContent = "offline for " + secs + "s - retrying...";
           }
         }
@@ -1659,7 +1721,15 @@ function watchForOffline() {
 
   schedule(IDLE_MS);
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) tick();
+    if (!document.hidden) {
+      // Whatever was counted before the page went away is about a network
+      // that may have been asleep, not about the server. Start the clock
+      // again from this moment; an overlay already up stays up until a probe
+      // settles it.
+      misses = 0;
+      downSince = 0;
+      tick();
+    }
   });
 }
 

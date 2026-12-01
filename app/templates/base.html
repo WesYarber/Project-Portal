@@ -12,6 +12,11 @@
    the one class of bug a screenshot of the page body cannot show. #}
 <meta name="color-scheme" content="{{ theme_stock() }}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+{# Which process rendered this page. The offline overlay (app.js, watchForOffline)
+   reads it against the X-Portal-Boot header on /api/ping: same id, the server
+   never went away and the page stays; a different id, the portal restarted
+   under us and the page reloads to match the code now running. #}
+<meta name="portal-boot" content="{{ BOOT_ID }}">
 <title>{% block title %}Project Portal{% endblock %}</title>
 {# Fira Code, served from this origin rather than fonts.googleapis.com. A
    webfont <link> to Google hands them the visitor's IP, user agent and - in the

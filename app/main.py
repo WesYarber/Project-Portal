@@ -31,6 +31,7 @@ from app import (
     attachments,
     claudeapp,
     claudelogin,
+    cliupdate,
     climemory,
     config,
     crossproject,
@@ -1028,6 +1029,7 @@ templates.env.globals["summary_bullet"] = db.summary_bullet
 templates.env.filters["status_badge"] = config.status_badge
 templates.env.globals["META_PROJECT_SLUG"] = config.META_PROJECT_SLUG
 templates.env.globals["MODEL_CHOICES"] = config.LIVE_MODEL_CHOICES
+templates.env.globals["BOOT_ID"] = live.BOOT_ID
 templates.env.globals["VERIFY_DEPTH_CHOICES"] = verifydepth.DEPTH_LABELS
 templates.env.globals["media_kind"] = attachments.media_kind
 templates.env.globals["note_pending"] = notes.is_pending
@@ -3479,6 +3481,7 @@ async def settings_page(request: Request) -> HTMLResponse:
             # not, it is the only place the portal says so, and it is the
             # answer to "why did that run use Opus 5 when I picked 5.5".
             "model_degradations": config.degraded_models(),
+            "cli_update_last": cliupdate.last_attempt(),
             "skill_addresses": addresswatch.last_result(),
             "strays": _stray_view(),
         },
@@ -4149,8 +4152,17 @@ async def api_status() -> JSONResponse:
 async def api_ping() -> PlainTextResponse:
     """Cheapest possible liveness check - no DB, no templates. The offline
     overlay polls this while the service is restarting itself, so it has to
-    answer even when the rest of the app is still warming up."""
-    return PlainTextResponse("pong")
+    answer even when the rest of the app is still warming up.
+
+    The boot id rides along as a header, with the body left as the bare "pong"
+    every deploy script greps for. The overlay compares it with the id the page
+    was rendered under (base.html) to decide whether a gap in the pings was the
+    portal restarting - reload, the page is from old code - or only the client
+    losing its network for a moment, which is what an iPhone does every time a
+    home-screen app comes back from the background. Before this, the second
+    case reloaded the page too, and worse, showed the OFFLINE art for a server
+    that never went anywhere (Wes, 2026-12-01)."""
+    return PlainTextResponse("pong", headers={"X-Portal-Boot": live.BOOT_ID})
 
 
 @app.get("/api/version")

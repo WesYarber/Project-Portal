@@ -66,7 +66,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from app import config, db, limits, modeladopt, notify
+from app import cliupdate, config, db, limits, modeladopt, notify
 
 log = logging.getLogger("portal.modelwatch")
 
@@ -254,7 +254,7 @@ def announcement(model: dict, verdict: Optional[dict] = None) -> tuple[str, str]
             f"`{model['id']}` is out and the portal is pinned to it. This "
             f"machine's Claude CLI is {config.cli_version()} and it needs "
             f"{required}, so runs keep using the previous model until "
-            f"`claude update` runs - then it switches by itself.{released}",
+            f"{_update_clause()}{released}",
         )
     if verdict.get("adopted"):
         return (
@@ -288,13 +288,39 @@ def gate_announcement(row: dict) -> tuple[str, str]:
         f"The portal is pinned to `{row['model_id']}`, but this machine's "
         f"Claude CLI is {config.cli_version()} and it needs {required}, so "
         f"runs spawn the plain `{row['alias']}` alias - an older model - "
-        f"instead. Run `claude update` here and they switch by themselves.",
+        f"instead, until {_update_clause()}",
     )
 
 
-def live_announcement(cleared: dict) -> tuple[str, str]:
-    """The (title, body) for a gated adoption that has just gone live."""
+def _update_clause() -> str:
+    """How the gap closes, worded for whether the portal closes it itself.
+
+    With `cli_auto_update` on, the daily model check runs `claude update` in
+    the same pass that found the gate, so the notification can promise it. Off,
+    the only thing that closes it is Wes at a terminal, and the notification
+    has to say so rather than imply it will sort itself out.
+    """
+    if cliupdate.enabled():
+        return "the portal runs `claude update` for you, which it does right after this - then it switches by itself."
+    return "`claude update` runs here - then it switches by itself."
+
+
+def live_announcement(cleared: dict, update: Optional[dict] = None) -> tuple[str, str]:
+    """The (title, body) for a gated adoption that has just gone live.
+
+    `update` is the `cliupdate.run_update` result when the portal itself just
+    ran `claude update` and that is what opened the gate; then the body says so
+    and names both versions, because "new enough now" would leave him wondering
+    who updated his CLI.
+    """
     label = cleared.get("label") or cleared["model_id"]
+    if update and update.get("changed"):
+        return (
+            f"{label} is live",
+            f"The portal ran `claude update` on this machine "
+            f"({update.get('before')} -> {update.get('after')}), so runs are "
+            f"spawning `{cleared['model_id']}` from now on.",
+        )
     return (
         f"{label} is live",
         f"The Claude CLI on this machine is new enough now, so runs are "
@@ -379,13 +405,26 @@ async def run_check() -> dict:
     except Exception:  # noqa: BLE001
         log.exception("Could not announce a withheld model pin")
 
+    # A gate is a pin waiting on `claude update`. Wes's answer on models is a
+    # standing "always adopt", so the portal runs the update itself rather than
+    # asking him to - here, after every gate of this pass has been recorded and
+    # before the loop below looks for gates that have opened. None when the
+    # switch is off or nothing is gated; a failed update is logged and the gate
+    # simply stays, to be tried again tomorrow.
+    update: Optional[dict] = None
+    try:
+        update = await asyncio.to_thread(cliupdate.update_if_gated)
+    except Exception:  # noqa: BLE001
+        log.exception("Could not run claude update for a gated model")
+
     # And an adoption that was waiting on `claude update`, now that it is not.
     try:
         for cleared in modeladopt.cleared_gates():
-            title, body = live_announcement(cleared)
+            title, body = live_announcement(cleared, update)
             await _send(title, body, cleared["model_id"])
     except Exception:  # noqa: BLE001
         log.exception("Could not announce a cleared model gate")
 
     result["adopted"] = adopted
+    result["cli_update"] = update
     return result

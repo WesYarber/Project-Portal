@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import module_state  # noqa: E402 - tests/, inserted just above
 
-from app import config, db, mirror, quiet, transcribe  # noqa: E402
+from app import cliupdate, config, db, mirror, quiet, transcribe  # noqa: E402
 
 # 13:00 in America/Chicago, the middle of a working afternoon. Quiet hours (23
 # -> 07) are the one guard in the scheduler that reads the wall clock with no
@@ -42,6 +42,18 @@ class _FixedNow(datetime):
     def now(cls, tz=None):  # noqa: D102 - matches datetime.now
         return _DAYTIME.astimezone(tz) if tz else _DAYTIME.replace(tzinfo=None)
 
+
+
+class _StubbedUpdate:
+    """What `cliupdate._spawn` returns under the suite: a failed run that says
+    why, in the shape of a CompletedProcess."""
+    returncode = 1
+    stdout = ""
+    stderr = "claude update is stubbed out under the test suite"
+
+
+def _no_real_cli_update(timeout: float):
+    return _StubbedUpdate()
 
 @pytest.fixture(autouse=True)
 def temp_data_dir(tmp_path, monkeypatch):
@@ -111,6 +123,15 @@ def temp_data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "refresh_cli_version",
                         lambda: config._cli_version_cache,  # noqa: SLF001
                         raising=False)
+    # And the daily check now runs `claude update` itself when a pin is gated
+    # (app/cliupdate.py) - which, under the pinned-old version above, is
+    # ALWAYS. Two seams: the hook is a no-op by default, so the suite's model
+    # checks behave as they did before it existed, and the subprocess behind it
+    # answers with a failure rather than touching the real binary, so a test
+    # that restores the hook still cannot update the CLI under the suite.
+    # tests/test_cliupdate.py restores the hook and stubs the subprocess itself.
+    monkeypatch.setattr(cliupdate, "update_if_gated", lambda: None, raising=False)
+    monkeypatch.setattr(cliupdate, "_spawn", _no_real_cli_update, raising=False)
 
     if db._CONN is not None:  # noqa: SLF001
         db._CONN.close()  # noqa: SLF001
