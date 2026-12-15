@@ -206,8 +206,8 @@ MUTATIONS = [
      "(control) a name that does not exist must go red"),
 
     (MN,
-     '    ran = False\n    if then == "run":',
-     '    ran = False  # noqa\n    if then == "run":',
+     '    ran = False\n    refused = _manual_refusal(project) if then == "run" else ""',
+     '    ran = False  # noqa\n    refused = _manual_refusal(project) if then == "run" else ""',
      "(control) a comment-only edit must NOT go red"),
 ]
 
