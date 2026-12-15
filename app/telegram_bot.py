@@ -323,7 +323,12 @@ async def _dispatch_intent(intent: dict, original_text: str, chat_id: str) -> No
     if name == "run":
         # The same gesture as the web button: the run starts now and the
         # project is active again from whatever shelf it was on.
-        await worker.run_now(project, via=" via Telegram")
+        refused = await worker.run_now(project, via=" via Telegram")
+        if refused is not None:
+            # A usage window really at 100% - the one thing that turns a
+            # person's "run X" down (app/manualgate.py). Say so, with when.
+            await notify.send_telegram_text(chat_id, refused.message)
+            return
         await notify.send_telegram_text(chat_id, persona.say("run_queued", title=project["title"]))
         return
 

@@ -26,6 +26,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from app import ask, claudeapp, config, db, extrun, midrun, notify, oneoff, runlog, worker
+from tests.usage_reading import live_reading
 
 HOST = "test-laptop"
 API = "/api/ext/v1"
@@ -173,13 +174,23 @@ def test_a_workspace_held_by_a_leftover_agent_is_busy(client, monkeypatch):
 
 
 def test_the_usage_limit_refuses_a_start(client):
+    """Refused only on a live reading at 100% (app/manualgate.py)."""
     project = here()
-    later = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
-    db.set_setting("backoff_until", later)
+    live_reading(weekly=100.0)
     r = start(client, "fridge-board")
     assert r.status_code == 409
     assert r.json()["reason"] == "usage_limit"
+    assert "weekly window is at 100%" in r.json()["error"]
     assert runs_of(project) == []
+
+
+def test_the_scheduler_backoff_does_not_refuse_a_start(client):
+    """`backoff_until` is the scheduler's guess (on wes-wm, 2026-12-15, a flat
+    hour armed by an expired login); a person's request does not answer to it."""
+    here()
+    later = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    db.set_setting("backoff_until", later)
+    assert start(client, "fridge-board").status_code == 201
 
 
 def test_a_restart_in_progress_refuses_a_start(client, monkeypatch):

@@ -82,8 +82,11 @@
     {{ usage.research_queued }} queued for research
   </span>
   {% endif %}
+  {% if usage.cli_auth and usage.cli_auth.expired %}
+  <span class="cli-auth-expired" title="{{ usage.cli_auth.detail }}"><span class="dot warn"></span><a href="/settings#claude-account">{{ usage.cli_auth.message }}</a> (or log in from Settings)</span>
+  {% endif %}
   {% if usage.in_backoff %}
-  <span><span class="dot warn"></span>backing off {{ usage.backoff_in }} (until {{ usage.backoff_until }})</span>
+  <span title="scheduled runs only - run agent now is refused only when a live reading shows a window at 100%"><span class="dot warn"></span>scheduled runs backing off {{ usage.backoff_in }} (until {{ usage.backoff_until }})</span>
   {% endif %}
   {# The account's real Claude windows, alongside the portal's own invented
      run budget - the two answer different questions and the run budget was

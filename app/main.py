@@ -30,6 +30,7 @@ from app import (
     ask,
     attachments,
     claudeapp,
+    cliauth,
     claudelogin,
     climemory,
     cliupdate,
@@ -50,6 +51,7 @@ from app import (
     launch,
     limitpause, limits,
     live,
+    manualgate,
     mediamd,
     memory,
     midrun,
@@ -474,6 +476,9 @@ def usage_snapshot() -> dict:
         "research_queued": db.count_research_queued(),
         "backoff_until": backoff_until,
         "in_backoff": in_backoff,
+        # An expired CLI login is shown as itself, never as a usage backoff
+        # (app/cliauth.py) - the two need different hands to fix.
+        "cli_auth": cliauth.status(),
         "backoff_in": _humanize_seconds(backoff_in) if backoff_in else "",
         "worker_enabled": (db.get_setting("worker_enabled") or "1") == "1",
     }
@@ -1422,6 +1427,9 @@ async def project_page(request: Request, slug: str) -> HTMLResponse:
             "journal_attachments": db.attachments_by_journal(project["id"]),
             "ssh_command": config.ssh_command(slug),
             "build_gated": worker.build_gated(project),
+            # Non-None only when a live reading shows the window this
+            # project's run would draw on at 100% (app/manualgate.py).
+            "run_refusal": manualgate.for_project(project),
             # Where else it lives and its Claude app sessions (app/claudeapp.py),
             # or None for a project nobody has linked from the Claude app.
             "claude_app": claudeapp.page_view(project),
@@ -1879,6 +1887,17 @@ async def unlink_project(slug: str, other_id: int = Form(...)) -> RedirectRespon
     return RedirectResponse(url=f"/project/{slug}#related", status_code=303)
 
 
+def _manual_refusal(project) -> str:
+    """The sentence a person's run press is turned down with, or "". Only a
+    live reading at 100% refuses one (app/manualgate.py); it is journaled so
+    the page the press patches back to says why."""
+    refused = manualgate.for_project(project)
+    if refused is None:
+        return ""
+    db.add_journal(project["id"], "system", "status", refused.message)
+    return refused.message
+
+
 async def _start_parallel(project) -> bool:
     """Start a parallel run and, when it is refused, say so where Wes will see
     it. A press that produced nothing and explained nothing is the failure he
@@ -1968,6 +1987,9 @@ async def add_note(
         # manual run always queues, so note_line does not consult it there.
         ran = False
         if then == "run":
+            refused = _manual_refusal(project)
+            if refused:
+                return receipt.Receipt(f"/project/{slug}", refused)
             if db.display_state(project) != "active":
                 db.set_user_state(project, "active")
             await worker.queue_manual_run(project["id"])
@@ -2007,6 +2029,13 @@ async def add_note(
     # Ordering matters: the note is already in the journal above, so the run
     # queued here cannot start without it.
     ran = False
+    refused = _manual_refusal(project) if then == "run" else ""
+    if refused:
+        # The note is filed above; only the run is turned down, and the
+        # journal line `_manual_refusal` wrote says when it can start.
+        return receipt.Receipt(
+            f"/project/{slug}", f"ok: note filed on {slug}; {refused}"
+        )
     if then == "run":
         if db.display_state(project) != "active":
             db.set_user_state(project, "active")
@@ -2260,7 +2289,11 @@ async def run_now(slug: str) -> RedirectResponse:
     """The run button is also a state gesture: asking for an agent puts the
     project back on the active shelf, whatever it was (see worker.run_now)."""
     project = _get_project_or_404(slug)
-    await worker.run_now(project)
+    refused = await worker.run_now(project)
+    if refused is not None:
+        # The one refusal left (app/manualgate.py). `run_now` has journaled it
+        # on the page this patches back to; the receipt says it to curl.
+        return receipt.Receipt(f"/project/{slug}", refused.message)
     return RedirectResponse(url=f"/project/{slug}", status_code=303)
 
 
@@ -3765,6 +3798,7 @@ async def claude_login_finish(code: str = Form("")) -> RedirectResponse:
     # The exchange is a network round trip; off the event loop with it.
     result = await asyncio.to_thread(claudelogin.finish, code)
     if result.get("ok"):
+        cliauth.note_ok()
         # The usage cache was answering with the dead token's reading (or a
         # cached error). Refresh it now so the page reflects the new login
         # without waiting for the poller's next lap.

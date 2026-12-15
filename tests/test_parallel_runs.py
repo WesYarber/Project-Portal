@@ -26,6 +26,7 @@ from starlette.testclient import TestClient
 from app import (
     agent_runner, config, daycycle, db, main, orphans, parallel, worker, worklock,
 )
+from tests.usage_reading import live_reading
 
 
 @pytest.fixture
@@ -440,18 +441,33 @@ def test_the_per_project_agent_cap_is_enforced(temp_data_dir):
     assert "limit" in why
 
 
-def test_the_portal_wide_run_cap_still_applies(temp_data_dir, monkeypatch):
+def test_the_portal_wide_run_cap_does_not_hold_a_parallel_press(temp_data_dir, monkeypatch):
+    """Wes, 2026-12-15: no parallel cap may block a manual start. The cap
+    paces the scheduler; this is a person asking for a second agent now."""
     project = make_project()
     db.create_run(project["id"], "build", "opus")
     monkeypatch.setitem(worker._inflight, 999, None)
     monkeypatch.setattr(worker.pacing, "parallel_cap", lambda n: 1)
+    spawned: list = []
+    monkeypatch.setattr(worker, "spawn_run", lambda *a, **k: spawned.append(k) or 1)
+
+    started, why = asyncio.run(worker.start_parallel_run(project))
+
+    assert started is True and why == ""
+    assert spawned == [{"parallel": True}]
+
+
+def test_a_window_at_100_refuses_a_parallel_press_and_says_when(temp_data_dir, monkeypatch):
+    project = make_project()
+    db.create_run(project["id"], "build", "opus")
+    resets = live_reading(session=100.0)
     monkeypatch.setattr(worker, "spawn_run",
                         lambda *a, **k: pytest.fail("should not have spawned"))
 
     started, why = asyncio.run(worker.start_parallel_run(project))
 
     assert started is False
-    assert "cap" in why
+    assert "at 100%" in why and resets.strftime("%H:%M UTC") in why
 
 
 def test_with_nothing_running_the_button_just_runs_normally(temp_data_dir, monkeypatch):

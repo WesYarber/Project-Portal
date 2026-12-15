@@ -14,7 +14,7 @@ from string import Template
 from typing import Callable, Optional
 
 from app import (
-    addresswatch, agent_runner, apiretry, claudeapp, config, crashloop, daycycle, db, hookguard, journalfile,
+    addresswatch, agent_runner, apiretry, claudeapp, cliauth, config, crashloop, daycycle, db, hookguard, journalfile,
     limitpause, limits, manualqueue, memory, midrun, mirror, modelwatch, nodes, notes, notify, oneoff, orphans,
     pacing, people,
     portalmcp, preview, pricing, proof, quiet,
@@ -24,6 +24,7 @@ from app import (
 # Imported under a name of its own: `parallel` alone reads as the global
 # concurrency cap everywhere else in this module (`pacing.parallel_cap`), and
 # this is the per-project worktree mechanism, which is a different thing.
+from app import manualgate
 from app import parallel as parallel_runs
 
 log = logging.getLogger("portal.worker")
@@ -362,10 +363,18 @@ def idle_reason() -> str:
             "service, which happens the moment the current runs finish "
             "(run agent now still starts one)"
         )
+    if cliauth.expired():
+        return (
+            f"{cliauth.MESSAGE} on this machine; scheduled runs are held until a "
+            "run gets through (run agent now still starts one)"
+        )
     if _in_backoff():
         left = _parse_iso(db.get_setting("backoff_until") or "")
         remaining = int((left - datetime.now(timezone.utc)).total_seconds()) if left else 0
-        return f"backing off after a usage limit - retrying in {daycycle.humanize_seconds(remaining)}"
+        return (
+            f"backing off after a usage limit - scheduled runs retry in "
+            f"{daycycle.humanize_seconds(remaining)} (run agent now still starts one)"
+        )
     if not manual_queue.empty():
         return "a manual run is queued and about to start"
     if (db.get_setting("worker_enabled") or "1") != "1":
@@ -570,9 +579,16 @@ async def _tick() -> None:
         await _start_manual_runs()
         return
     await _maybe_spend_down()
-    if _in_backoff():
-        await _maybe_reflect()
-        await _maybe_compact()
+    login_hold = cliauth.hold_seconds() > 0
+    if _in_backoff() or login_hold:
+        # `backoff_until` and the expired-login hold are for the scheduler's own
+        # work. A person's "run agent now" answers only to a live reading at
+        # 100% (app/manualgate.py, checked in `_start_one`) - Wes, 2026-12-15,
+        # after this return swallowed his button for an afternoon on a guess.
+        await _start_manual_runs()
+        if not login_hold:
+            await _maybe_reflect()
+            await _maybe_compact()
         return
 
     # Runs parked for the usage window come back before anything new starts:
@@ -659,9 +675,11 @@ async def _start_manual_runs() -> None:
 
     Wes, 2026-10-15: pressing "run agent now" should "always be able to
     override some other limit aside from being at usage limits". The usage
-    limit is honored by the caller - `_tick` returns on `_in_backoff()` before
-    reaching here - and the one rule a person cannot override is two agents in
-    one workspace, so a project that is busy is put back by `_start_one`.
+    limit is the one throttle honored, and only as a fresh live reading at
+    100% (app/manualgate.py, in `_start_one`) - never `backoff_until`, which
+    is the scheduler's own guess. The one other rule a person cannot override
+    is two agents in one workspace, so a project that is busy is put back by
+    `_start_one`.
     Bounded by the queue's length on entry, because that put-back goes to the
     end of the queue and an unbounded loop would spin on it.
     """
@@ -694,6 +712,14 @@ async def _start_one(manual_only: bool = False) -> bool:
             # for an agent to work on, so not even a person's "run now" starts
             # one. Dropped rather than passed on, or `_pick_project` would fall
             # through to a scheduled pick that skipped every pacing guard.
+            return False
+        wanted = db.get_project(manual_project_id)
+        refused = manualgate.for_project(wanted) if wanted is not None else None
+        if refused is not None:
+            # A window really is at 100%. Dropped, not re-queued - a request
+            # held for hours would start long after anyone remembers making
+            # it - and said on the project's page, with when to try again.
+            db.add_journal(manual_project_id, "system", "status", refused.message)
             return False
     elif manual_only or not worker_enabled:
         return False
@@ -2850,16 +2876,28 @@ async def queue_manual_run(project_id: int) -> None:
     _wake.set()
 
 
-async def run_now(project: db.sqlite3.Row, via: str = "") -> None:
+async def run_now(
+    project: db.sqlite3.Row, via: str = ""
+) -> Optional[manualgate.Refusal]:
     """Wes pressed "run agent now" (the web button, or "run X" over Telegram):
     the agent starts immediately and the project is active again from whatever
     shelf it was on - review, backlog, done, or under a pause. Deliberately
     NOT a build approval: on a gated project this same button reads "run
     planning pass", and running one must not open the gate - approving is its
     own click. The stage moves before the run is queued so the run's prompt
-    already sees the project active."""
+    already sees the project active.
+
+    Returns the refusal when a live reading shows the usage window this run
+    would draw on at 100% - the one reason a person's press is turned down
+    (app/manualgate.py). It is journaled on the project too, so the page the
+    button patches says why instead of the label quietly reverting."""
+    refused = manualgate.for_project(project)
+    if refused is not None:
+        db.add_journal(project["id"], "system", "status", refused.message)
+        return refused
     _reactivate_for_run(project, via)
     await queue_manual_run(project["id"])
+    return None
 
 
 def _reactivate_for_run(project: db.sqlite3.Row, via: str = "") -> None:
@@ -2900,8 +2938,10 @@ def start_requested_run(
     the tick would have applied to a manual run:
 
     * never a project whose code lives on another machine;
-    * never inside the usage-limit backoff - the one throttle a person's
-      request does not override (Wes, 2026-10-15);
+    * never while a fresh live reading shows a window this run draws on at
+      100% - the one throttle a person's request does not override, and the
+      only form of it (Wes, 2026-12-15; app/manualgate.py). The scheduler's
+      `backoff_until` is deliberately not consulted;
     * never while the service is about to restart under it;
     * never a second agent in a workspace, whether the other one holds a run
       row (running, or parked for the usage window) or only the lease;
@@ -2927,12 +2967,9 @@ def start_requested_run(
             "This project's code lives on another machine, so the portal never runs an "
             "agent on it; work on it there.",
         )
-    if _in_backoff():
-        return StartRefused(
-            "usage_limit",
-            f"The Claude usage limit is spent until {db.get_setting('backoff_until')}; "
-            "no run can start before then.",
-        )
+    refused = manualgate.for_project(fresh, "" if kind == "auto" else kind)
+    if refused is not None:
+        return StartRefused("usage_limit", refused.message)
     if _restarting:
         return StartRefused(
             "restarting", "The portal is restarting to load new code; try again in a minute."
@@ -3010,13 +3047,12 @@ async def start_parallel_run(project: db.sqlite3.Row) -> tuple[bool, str]:
             f"allow more. The note is saved and the run in flight will read it."
         )
 
-    slots = pacing.parallel_cap(db.max_parallel_runs())
-    if len(_inflight) >= slots:
-        return False, (
-            f"Not started: the portal is already running {len(_inflight)} agent(s) "
-            f"across all projects, which is its cap ({slots}). The note is saved and "
-            f"will be picked up as soon as a slot frees."
-        )
+    # The portal-wide parallel cap is deliberately not checked: it paces the
+    # scheduler, and this is a person's press (Wes, 2026-12-15). The one thing
+    # that refuses it is a usage window really at 100%.
+    refused = manualgate.for_project(project)
+    if refused is not None:
+        return False, f"{refused.message} The note is saved for the next run."
 
     # Asking for a second agent on a project that is paused or parked in review
     # is asking for the project back - the same rule a plain note follows. It is
@@ -3520,6 +3556,10 @@ async def _maybe_spend_down() -> None:
 REFLECT_SLOT = -1
 
 
+REFLECT_ATTEMPT_KEY = "last_reflect_attempt_at"
+REFLECT_RETRY_MIN = 60
+
+
 async def _maybe_reflect() -> None:
     # "Run agents automatically" off means off. This gate used to live only in
     # `_start_one`, which covers scheduled *project* runs - so the two
@@ -3546,6 +3586,15 @@ async def _maybe_reflect() -> None:
         return
     if daycycle.local_now().hour < daycycle.reset_hour():
         return
+    # At most one attempt per REFLECT_RETRY_MIN. The failures that do not stamp
+    # the day (a rate limit, a lock conflict) used to be retried every tick -
+    # on wes-wm on 2026-12-15 that was a reflect a minute, each one re-arming
+    # the backoff that was holding the rest of the board.
+    last = _parse_iso(db.get_setting(REFLECT_ATTEMPT_KEY) or "")
+    now = datetime.now(timezone.utc)
+    if last is not None and now - last < timedelta(minutes=REFLECT_RETRY_MIN):
+        return
+    db.set_setting(REFLECT_ATTEMPT_KEY, now.isoformat(timespec="seconds"))
     # Spawned rather than awaited: the tick must keep returning promptly now
     # that it is responsible for topping up parallel run slots, and a reflect
     # can take as long as any other run. It holds a slot under a fixed key,

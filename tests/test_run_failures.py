@@ -36,6 +36,7 @@ import time
 import pytest
 
 from app import agent_runner, db, manualqueue, runlog, settings_form, worker
+from tests.usage_reading import live_reading
 
 
 @pytest.fixture
@@ -522,15 +523,62 @@ async def test_a_full_board_still_holds_scheduled_runs(project, spawned, full_bo
 
 
 @pytest.mark.asyncio
-async def test_the_usage_limit_still_holds_a_manual_run(
-    project, spawned, full_board, monkeypatch
-):
-    """The one limit Wes kept: a run started into a spent window just fails."""
+async def test_the_backoff_does_not_hold_a_manual_run(project, spawned, full_board, monkeypatch):
+    """Wes, 2026-12-15: "make sure I can always start runs manually unless my
+    usage is all the way used up." `backoff_until` is the scheduler's guess -
+    on wes-wm it was a flat hour armed by an expired login - so it holds
+    scheduled work and nothing a person pressed."""
     monkeypatch.setattr(worker, "_in_backoff", lambda: True)
     await worker.manual_queue.put(project["id"])
     await worker._tick()
+    assert [pid for pid, _ in spawned] == [project["id"]]
+
+
+@pytest.mark.asyncio
+async def test_the_backoff_still_holds_scheduled_runs(project, spawned, full_board, monkeypatch):
+    monkeypatch.setattr(worker, "_inflight", {})
+    monkeypatch.setattr(worker, "_in_backoff", lambda: True)
+    await worker._tick()
     assert spawned == []
-    assert worker.manual_queue.ids() == [project["id"]]
+
+
+@pytest.mark.asyncio
+async def test_an_expired_login_holds_scheduled_runs_but_not_a_manual_one(
+    project, spawned, full_board, monkeypatch
+):
+    """app/cliauth.py: an expired login holds the scheduler for half an hour
+    a failure, so it costs two failed runs an hour rather than one a minute -
+    and never a person's press, which is how they find out it works again."""
+    from app import cliauth
+
+    monkeypatch.setattr(worker, "_inflight", {})
+    cliauth.note_failure("Failed to authenticate")
+    await worker._tick()
+    assert spawned == []
+    await worker.manual_queue.put(project["id"])
+    await worker._tick()
+    assert [pid for pid, _ in spawned] == [project["id"]]
+
+
+@pytest.mark.asyncio
+async def test_a_window_at_100_refuses_a_manual_run_and_says_why(project, spawned, full_board):
+    """The one limit a press answers to: a live reading at 100%. Dropped
+    rather than held, and the project's page says when it can start."""
+    resets = live_reading(session=100.0)
+    await worker.manual_queue.put(project["id"])
+    await worker._tick()
+    assert spawned == []
+    assert worker.manual_queue.ids() == []
+    said = [j["content_md"] for j in db.list_journal(project["id"])]
+    assert any("session window is at 100%" in b and resets.strftime("%H:%M UTC") in b for b in said)
+
+
+@pytest.mark.asyncio
+async def test_a_window_at_99_does_not_refuse_a_manual_run(project, spawned, full_board):
+    live_reading(session=99.0, weekly=99.0)
+    await worker.manual_queue.put(project["id"])
+    await worker._tick()
+    assert [pid for pid, _ in spawned] == [project["id"]]
 
 
 @pytest.mark.asyncio

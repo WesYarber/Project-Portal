@@ -16,7 +16,7 @@ from typing import Awaitable, Callable, Optional
 from app import (
     apiretry, attachments, config, crossproject, db, headroom, journalfile, limits,
     memory, midrun, notes, orphans, people, portalmcp, promptbudget, proposals, qdedupe, runlimit,
-    runlog, spawnauth, strays, subprojects, todos, unparsedreport, verifydepth,
+    cliauth, runlog, spawnauth, strays, subprojects, todos, unparsedreport, verifydepth,
     worklock,
 )
 
@@ -462,6 +462,8 @@ class RunResult:
     # saying out loud rather than leaving to look like a quiet success.
     report_unreadable: bool = False
     is_rate_limited: bool = False
+    # The CLI could not log in (app/cliauth.py) - never also a usage limit.
+    auth_failed: bool = False
     # What the CLI's own `api_retry` events said, accumulated as the stream
     # arrived (app/apiretry.py). Present on runs that SUCCEEDED too - the CLI
     # retries internally, so a run can wait out a quota wall and still finish
@@ -1705,7 +1707,15 @@ async def _supervise(
     # Only treat as rate-limited on an actual failure; agent output legitimately
     # mentioning "rate limits" must not trigger a backoff.
     failed = is_error or proc.returncode != 0
-    rate_limited = failed and _hit_a_usage_limit(retries, result_text, stderr)
+    # An expired login is checked first and wins: "this login reached its time
+    # limit" holds both "limit" and "reach", and read as a usage limit it armed
+    # a flat hour's backoff that also swallowed manual runs (app/cliauth.py).
+    auth_failed = failed and cliauth.looks_like_auth_failure(result_text, stderr)
+    rate_limited = failed and not auth_failed and _hit_a_usage_limit(retries, result_text, stderr)
+    if auth_failed:
+        cliauth.note_failure(result_text or stderr)
+    elif not failed:
+        cliauth.note_ok()
 
     report, report_source = _pick_report(parsed, cwd)
     if report_source in ("structured", "recovered"):
@@ -1746,6 +1756,7 @@ async def _supervise(
         report=report,
         report_source=report_source,
         is_rate_limited=rate_limited,
+        auth_failed=auth_failed,
         retries=retries,
         oom_killed=mem.oom_killed,
         peak_memory_bytes=mem.peak_bytes,

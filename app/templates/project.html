@@ -444,6 +444,12 @@
         {% if active_run.paused %}agent paused{% else %}{% if active_run.active %}agent running...{% elif build_gated %}run planning pass{% else %}run agent now{% endif %}{% endif %}
       </button>
     </form>
+    {# The one reason a press is turned down: a live reading at 100%
+       (app/manualgate.py). Said beside the button, with the reset, rather
+       than letting the label revert with no word. #}
+    {% if run_refusal and not active_run.active %}
+    <span class="small muted run-refusal" title="{{ run_refusal.message }}">{{ run_refusal.short }}</span>
+    {% endif %}
     {% endif %}
     {# Pause and resume (app/midrun.py). Only offered while this portal
        process can reach the run's hooks - a run adopted across a restart

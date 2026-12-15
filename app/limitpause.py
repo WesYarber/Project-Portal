@@ -291,25 +291,41 @@ def resume_after(row) -> Optional[datetime]:
 def wake_blocked(row, now: Optional[datetime] = None) -> str:
     """Why this run cannot be woken by hand right now - "" when it can be.
 
-    There is exactly one reason, and it is not a refusal to argue with: the
-    usage window it is waiting for has not reopened. Waking a run into a
-    spent allowance does not get it further; the CLI refuses on its first
-    call and the run is parked again, a few cents and one wake later. So the
-    button is drawn grayed out with this sentence under it rather than
-    removed - never removed, and never silently disabled either.
+    There is exactly one reason: a fresh live usage reading shows a window
+    this run's model draws on at 100% (app/manualgate.py). Waking a run into
+    a spent allowance does not get it further; the CLI refuses on its first
+    call and the run is parked again. So the button is drawn grayed out with
+    this sentence under it rather than removed.
 
-    `MAX_RESUMES` is deliberately not a reason. A run that has used up its
-    wakes is not paused any more (`_park` settles it as an error instead), so
-    a paused row can never be at the cap.
+    The reset the row was parked with is deliberately NOT a reason any more.
+    It is often the scheduler's flat 60-minute guess - on wes-wm on 2026-12-15
+    a run parked on an expired login sat behind one with the live reading at
+    session 29% - and Wes's rule is that a person's press answers only to a
+    window really used up (2026-12-15). With no fresh reading, it goes.
+
+    `MAX_RESUMES` is not a reason either. A run that has used up its wakes is
+    not paused any more (`_park` settles it as an error instead), so a paused
+    row can never be at the cap. `now` is kept for callers; unused.
     """
+    from app import manualgate  # local: manualgate pulls in limits
+
     if row is None or _row_status(row) != STATUS:
         return "this run is not paused for the usage window"
-    until = resume_after(row)
-    now = now or datetime.now(timezone.utc)
-    if until is not None and until > now:
+    # Judged on the model the wake would actually spawn with - `resume_run`
+    # resolves it afresh, so a Fable run with Fable's window full comes back
+    # on Opus and is not refused for Fable.
+    try:
+        project = db.get_project(int(row["project_id"])) if row["project_id"] else None
+        task = str(row["task"] or "")
+    except (KeyError, IndexError, TypeError, ValueError):
+        project, task = None, ""
+    refused = manualgate.for_project(project, task)
+    if refused is not None:
+        when = f" - it reopens at {_fmt(refused.resets_at)}" if refused.resets_at else ""
         return (
-            f"the usage window is still shut - it reopens at {_fmt(until)}, and waking "
-            "the run before then would spend one of its wakes on another refusal"
+            f"the usage window is still shut ({' and '.join(refused.windows)} at 100%)"
+            f"{when}, and waking the run before then would spend one of its wakes on "
+            "another refusal"
         )
     return ""
 

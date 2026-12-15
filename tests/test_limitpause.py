@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import agent_runner, apiretry, db, limitpause, limits, runlog, worker
+from tests.usage_reading import live_reading
 
 CLI_TEXT = "You've hit your session limit · resets 7:30pm (UTC)"
 
@@ -929,12 +930,13 @@ def test_the_task_page_of_an_ordinary_task_has_no_hold(task):
 
 def test_a_run_inside_its_window_cannot_be_woken_and_says_why(project):
     """Waking a run into a spent allowance parks it again a few cents later,
-    so the button is off - with the reason, and with the hour on it."""
-    until = datetime.now(timezone.utc) + timedelta(hours=2)
-    run_id = _pause_now(project, until)
+    so the button is off while a live reading shows the window at 100% - with
+    the reason, and with the hour on it."""
+    resets = live_reading(session=100.0)
+    run_id = _pause_now(project, datetime.now(timezone.utc) + timedelta(hours=2))
     blocked = limitpause.wake_blocked(db.get_run(run_id))
     assert "still shut" in blocked
-    assert limitpause._fmt(until) in blocked
+    assert limitpause._fmt(resets) in blocked
     # And nothing happens if the route is posted anyway.
     assert "still shut" in worker.resume_now(run_id, by="Wes")
     assert db.get_run(run_id)["status"] == limitpause.STATUS
@@ -945,21 +947,24 @@ def test_a_run_whose_window_has_reopened_can_be_woken(project):
     assert limitpause.wake_blocked(db.get_run(run_id)) == ""
 
 
-def test_the_button_and_the_tick_agree_at_the_exact_boundary(project):
-    """`due` wakes a run at `until <= now`, so the button must be live at
-    `until == now` too. Off by one instant in the other direction and a run
-    the tick is about to pick up shows a grayed-out button explaining that it
-    cannot be resumed yet."""
-    # Whole seconds: the hold record is written with timespec="seconds", so
-    # a sub-second offset is not a boundary the stored value even has.
-    until = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(microsecond=0)
-    run_id = _pause_now(project, until)
-    row = db.get_run(run_id)
-    assert [r["id"] for r in limitpause.due(until)] == [run_id]
-    assert limitpause.wake_blocked(row, now=until) == ""
-    just_before = until - timedelta(seconds=1)
-    assert limitpause.due(just_before) == []
-    assert limitpause.wake_blocked(row, now=just_before) != ""
+def test_the_reset_a_run_was_parked_with_does_not_hold_the_button(project):
+    """Wes, 2026-12-15: a person's press answers only to a window really used
+    up. The parked reset is often the scheduler's flat-hour guess (on wes-wm,
+    armed by an expired login with the live reading at session 29%), so it
+    no longer grays the button out - neither alone nor beside a live reading
+    with room in it."""
+    run_id = _pause_now(project, datetime.now(timezone.utc) + timedelta(hours=1))
+    assert limitpause.wake_blocked(db.get_run(run_id)) == ""
+    live_reading(session=29.0, weekly=18.0)
+    assert limitpause.wake_blocked(db.get_run(run_id)) == ""
+
+
+def test_a_stale_reading_at_100_does_not_hold_the_button(project):
+    """Only a fresh reading refuses: a 100% from half an hour ago may
+    describe a window that has since reset, and a person asked."""
+    run_id = _pause_now(project, datetime.now(timezone.utc) + timedelta(hours=1))
+    live_reading(session=100.0, age=timedelta(minutes=30))
+    assert limitpause.wake_blocked(db.get_run(run_id)) == ""
 
 
 def test_a_run_that_is_not_paused_cannot_be_woken(project):
@@ -1064,6 +1069,12 @@ async def test_resume_all_wakes_the_due_ones_and_leaves_the_rest(monkeypatch):
                           build_approved=True, slug=f"p{i}")
         for i in range(3)
     ]
+    # The one that stays is the one whose model's window is at 100%: Opus's
+    # weekly is full, the other two run on Sonnet.
+    for p in due_projects[:2]:
+        db.update_project(p["id"], model="sonnet")
+    db.update_project(due_projects[2]["id"], model="opus")
+    live_reading(opus_weekly=100.0)
     due_ids = [
         _pause_now(p, datetime.now(timezone.utc) - timedelta(minutes=1))
         for p in due_projects[:2]
@@ -1124,7 +1135,7 @@ def test_the_run_page_grays_resume_now_out_with_the_reason(project):
     and the sentence under it says what it is waiting for."""
     from app.main import app
 
-    until = datetime.now(timezone.utc) + timedelta(hours=2)
+    until = live_reading(session=100.0)
     run_id = _pause_now(project, until)
     with TestClient(app) as client:
         page = client.get(f"/run/{run_id}").text
@@ -1137,6 +1148,7 @@ def test_the_run_page_grays_resume_now_out_with_the_reason(project):
 def test_posting_the_wake_route_too_early_says_so_on_the_page(project):
     from app.main import app
 
+    live_reading(weekly=100.0)
     run_id = _pause_now(project, datetime.now(timezone.utc) + timedelta(hours=2))
     with TestClient(app) as client:
         page = client.post(f"/run/{run_id}/wake", data={"next": f"/run/{run_id}"})
@@ -1149,9 +1161,12 @@ def test_posting_the_wake_route_too_early_says_so_on_the_page(project):
 def test_the_activity_page_lists_held_runs_and_offers_one_button(project, monkeypatch):
     from app.main import app
 
+    db.update_project(project["id"], model="sonnet")
     ready = _pause_now(project, datetime.now(timezone.utc) - timedelta(minutes=1))
     other = db.create_project("Other", description="x", stage="active",
                               build_approved=True, slug="other")
+    db.update_project(other["id"], model="opus")
+    live_reading(opus_weekly=100.0)
     waiting = _pause_now(other, datetime.now(timezone.utc) + timedelta(hours=2))
     with TestClient(app) as client:
         page = client.get("/activity").text
@@ -1165,6 +1180,7 @@ def test_the_activity_page_lists_held_runs_and_offers_one_button(project, monkey
 def test_the_activity_button_is_grayed_when_nothing_is_due(project):
     from app.main import app
 
+    live_reading(session=100.0)
     _pause_now(project, datetime.now(timezone.utc) + timedelta(hours=2))
     with TestClient(app) as client:
         page = client.get("/activity").text
@@ -1239,6 +1255,7 @@ def test_the_task_page_offers_resume_now_once_the_window_has_reopened(task):
 def test_the_task_page_grays_resume_now_out_while_the_window_is_shut(task):
     from app.main import app
 
+    live_reading(session=100.0)
     run_id = _pause_oneoff_now(task["id"], datetime.now(timezone.utc) + timedelta(hours=2))
     with TestClient(app) as client:
         page = client.get(f"/tasks/{task['id']}").text
