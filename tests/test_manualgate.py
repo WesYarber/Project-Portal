@@ -103,6 +103,21 @@ def test_two_full_windows_name_both_and_wait_for_the_later_reset(temp_data_dir):
     assert "windows are at 100%" in refused.message
 
 
+def test_two_full_windows_wait_for_the_later_of_their_resets(temp_data_dir):
+    """A run needs every full window open again, so the session reopening in
+    an hour does not make "try again then" true while the week is spent."""
+    from app import limits
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    soon, later = now + timedelta(hours=1), now + timedelta(days=3)
+    snap = limits.parse({"ok": True, "raw": {
+        "five_hour": {"utilization": 100.0, "resets_at": soon.isoformat()},
+        "seven_day": {"utilization": 100.0, "resets_at": later.isoformat()},
+    }}, now=now)
+    refused = manualgate.refusal("opus", snapshot=snap)
+    assert refused.resets_at == later
+
+
 # --- the run button and "add note and run" ----------------------------------
 
 
@@ -155,6 +170,20 @@ def test_add_note_and_run_files_the_note_but_refuses_the_run(client):
     assert "note filed" in resp.text and "at 100%" in resp.text
     assert worker.manual_queue.qsize() == 0
     assert any("do the thing" in b for b in journal_bodies(project["id"]))
+
+
+def test_an_empty_note_with_run_is_refused_like_the_button(client):
+    """An empty box with "and run" is the run button by another door, so a
+    full window refuses it with the same reason and queues nothing."""
+    project = db.create_project("Thing", stage="review", slug="thing")
+    resets = live_reading(session=100.0)
+    resp = client.post(
+        "/project/thing/note", data={"note": "", "then": "run"}, follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert "at 100%" in resp.text and resets.strftime("%H:%M UTC") in resp.text
+    assert worker.manual_queue.qsize() == 0
+    assert db.get_project(project["id"])["stage"] == "review"
 
 
 def test_add_note_and_run_ignores_the_backoff(client):
@@ -219,6 +248,7 @@ def test_the_dashboard_says_the_login_expired_not_backing_off(client):
     cliauth.note_failure(WES_WM)
     page = client.get("/").text
     assert "Claude CLI login expired - run `claude auth login`" in page
+    assert 'class="cli-auth-expired"' in page
     assert "backing off" not in page
     assert "login expired" in worker.idle_reason()
 
