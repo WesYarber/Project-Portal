@@ -483,6 +483,13 @@ async def test_a_pending_restart_still_holds_scheduled_runs(
         await other
 
 
+class _Busy:
+    """A run in flight, as far as the slot count is concerned."""
+
+    def done(self):
+        return False
+
+
 @pytest.fixture
 def full_board(restart_state, monkeypatch):
     """Every parallel slot taken, the usage window open, and the tick's
@@ -502,11 +509,7 @@ def full_board(restart_state, monkeypatch):
     monkeypatch.setattr(worker, "_daily_audit_prune", lambda: None)
     monkeypatch.setattr(worker, "_drain_parallel_branches", lambda: None)
 
-    class Busy:
-        def done(self):
-            return False
-
-    worker._inflight[99] = Busy()
+    worker._inflight[99] = _Busy()
 
 
 @pytest.mark.asyncio
@@ -552,6 +555,17 @@ async def test_an_expired_login_holds_scheduled_runs_but_not_a_manual_one(
     from app import cliauth
 
     monkeypatch.setattr(worker, "_inflight", {})
+    # A start fills a slot, as the real spawn does, so that a tick which
+    # wrongly ignores the hold fails this test instead of looping forever
+    # on a stub that never takes a slot.
+    real_spawn = worker.spawn_run
+
+    def spawn_and_take_a_slot(p, t):
+        run_id = real_spawn(p, t)
+        worker._inflight[1000 + len(worker._inflight)] = _Busy()
+        return run_id
+
+    monkeypatch.setattr(worker, "spawn_run", spawn_and_take_a_slot)
     cliauth.note_failure("Failed to authenticate")
     await worker._tick()
     assert spawned == []
