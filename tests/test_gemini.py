@@ -268,6 +268,17 @@ def test_a_running_tool_is_shown_as_soon_as_its_parameters_are_known():
     assert [e["message"]["content"][0]["type"] for e in out] == ["tool_use"]
 
 
+def test_a_schema_report_rides_the_result_like_claudes_but_only_a_successful_dict():
+    report = {"summary": ["built it"], "journal_entry_md": "# hi"}
+    ok = translate([{"event": "result", "result": {
+        "status": "SUCCESS", "response": json.dumps(report), "structured_output": report, "usage": {}}}])[-1]
+    assert ok["structured_output"] == report
+    for status, structured in (("ERROR", report), ("SUCCESS", "not a dict"), ("SUCCESS", None)):
+        out = translate([{"event": "result", "result": {
+            "status": status, "response": "x", "structured_output": structured, "usage": {}}}])[-1]
+        assert "structured_output" not in out, (status, structured)
+
+
 def test_the_result_text_is_the_clis_response_and_a_failure_leads_with_its_error():
     said = _step(1, "agent_response", text_delta="A first thought.")
     ok = translate([said, {"event": "result", "result": {
@@ -350,6 +361,14 @@ def test_the_argv_is_headless_and_carries_no_prompt(fake_cli):
     assert cmd == [str(gemini.binary()), "--model", "gemini-4-hydrogen-high",
                    "--input-format", "stream-json", "--output-format", "stream-json",
                    "--dangerously-skip-permissions"]
+
+
+def test_the_report_schema_is_passed_on_only_when_given(fake_cli):
+    fake_cli("exit 0\n")
+    assert "--json-schema" not in gemini.build_cmd("gemini-neon")
+    assert "--json-schema" not in gemini.build_cmd("gemini-neon", json_schema="")
+    assert gemini.build_cmd("gemini-neon", json_schema='{"type":"object"}')[-2:] == [
+        "--json-schema", '{"type":"object"}']
 
 
 def test_the_prompt_goes_in_as_one_json_line():
@@ -502,7 +521,7 @@ async def test_a_run_goes_through_the_cli_and_comes_back_claude_shaped(tmp_path,
     result = await agent_runner.run_claude(
         "the prompt,\non stdin", ws, "gemini-neon", timeout_min=1,
         on_event=lambda event, lines: seen.append(event),
-        # Claude-only arguments a worker passes to every run; all dropped.
+        # The schema is passed on; the Claude-only arguments are dropped.
         json_schema='{"type":"object"}', settings_json='{"hooks":{}}', mcp_config='{}',
         resume_session="abc", max_turns=7,
     )
@@ -511,7 +530,9 @@ async def test_a_run_goes_through_the_cli_and_comes_back_claude_shaped(tmp_path,
     assert (ws / "prompt.seen").read_text() == gemini.stdin_payload("the prompt,\non stdin")
     argv = (ws / "argv.seen").read_text().strip()
     assert argv == ("--model gemini-4-neon-high --input-format stream-json "
-                    "--output-format stream-json --dangerously-skip-permissions")
+                    "--output-format stream-json --dangerously-skip-permissions "
+                    '--json-schema {"type":"object"}')
+    # This stream's result carries no structured output, so the file is read.
     assert result.report == {"summary": ["built it"]} and result.report_source == "file"
     assert result.session_id == "conv-1"
     assert result.result_text == "All done."
@@ -519,6 +540,29 @@ async def test_a_run_goes_through_the_cli_and_comes_back_claude_shaped(tmp_path,
     assert result.cost_usd is None
     assert [e["type"] for e in seen] == [
         "system", "assistant", "assistant", "user", "assistant", "user", "assistant", "result"]
+
+
+@pytest.mark.asyncio
+async def test_a_schema_report_wins_over_the_file_and_the_summary_is_its_bullets(tmp_path, fake_cli):
+    # agy 1.5.31 with --json-schema: the final reply is the report as JSON,
+    # and the result carries it parsed. Measured on a live run 2026-12-16.
+    report = {"summary": ["built it", "tested it"], "journal_entry_md": "# done"}
+    stream = [
+        {"event": "init", "conversation_id": "conv-9", "init": {"model": "m", "cwd": "/w"}},
+        {"event": "step_update", "step_update": {"step_index": 1, "state": "DONE",
+         "step_type": "agent_response", "text_delta": json.dumps(report)}},
+        {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "conv-9",
+         "response": json.dumps(report) + "\n", "structured_output": report, "usage": {}}},
+    ]
+    fake_cli("cat > /dev/null\n"
+             "mkdir -p .portal && echo '{\"summary\": [\"the file\"]}' > .portal/report.json\n"
+             + emit(stream))
+    sign_in()
+    result = await agent_runner.run_claude(
+        "p", tmp_path / "ws", "gemini-neon", timeout_min=1, json_schema='{"type":"object"}')
+    assert result.ok
+    assert result.report == report and result.report_source == "structured"
+    assert result.result_text == "built it; tested it"
 
 
 @pytest.mark.asyncio

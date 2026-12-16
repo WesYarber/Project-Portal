@@ -466,7 +466,7 @@ def spawn_env(base: dict[str, str], guard_url: Optional[str] = None) -> dict[str
     return env
 
 
-def build_cmd(model: str) -> Optional[list[str]]:
+def build_cmd(model: str, json_schema: Optional[str] = None) -> Optional[list[str]]:
     """The argv for a headless run, or None when the CLI is not installed.
 
     No prompt in it, for the reason `agent_runner.build_cmd` gives, and here
@@ -476,16 +476,26 @@ def build_cmd(model: str) -> Optional[list[str]]:
     `stdin_payload`) and is headless by itself. `--dangerously-skip-permissions`
     is this CLI's auto-approve; without it a tool call that would need a yes is
     "soft-denied" and the run carries on having done nothing.
+
+    `json_schema` is the run report's schema (`report_schema.py`), the same
+    string a Claude run gets. agy 1.5.31 makes the model's final reply conform
+    to it and hands the parsed object back as the result's
+    `structured_output`, which the `Translator` passes through - so a Gemini
+    report arrives schema-shaped instead of depending on the agent writing
+    `.portal/report.json` (which still works as the fallback).
     """
     prefix = launcher()
     if prefix is None:
         return None
-    return prefix + [
+    cmd = prefix + [
         "--model", cli_model(model),
         "--input-format", "stream-json",
         "--output-format", "stream-json",
         "--dangerously-skip-permissions",
     ]
+    if json_schema:
+        cmd += ["--json-schema", json_schema]
+    return cmd
 
 
 def stdin_payload(prompt: str) -> str:
@@ -660,5 +670,12 @@ class Translator:
                 # does not invent one.
                 "total_cost_usd": None,
             })
+            # `--json-schema`'s parsed report, in the field a Claude result
+            # carries it in, so `agent_runner._pick_report` reads both alike.
+            # Only a dict is a report; anything else is left for the
+            # `.portal/report.json` fallback.
+            structured = result.get("structured_output")
+            if not failed and isinstance(structured, dict):
+                out[-1]["structured_output"] = structured
             return out
         return []

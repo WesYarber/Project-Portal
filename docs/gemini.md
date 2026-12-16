@@ -104,7 +104,6 @@ list:
 
 | Claude run | Gemini run |
 | --- | --- |
-| The report is a schema-validated `StructuredOutput` call | The agent writes `.portal/report.json`, which the contract already allows |
 | Pause, and a note delivered mid-run (`app/midrun.py`) | Neither; the page does not offer them. A note waits for the next run |
 | A question asked and answered mid-run (`app/portalmcp.py`) | Questions go in the report |
 | A spent usage window pauses the run and resumes the session | A spent quota fails the run, with the reason on it |

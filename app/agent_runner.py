@@ -1487,11 +1487,12 @@ async def run_claude(
         # fix it: a CLI that is missing or signed out fails every run the same
         # way, and the Settings card is the only place that changes.
         why_not = gemini.unavailable_reason()
-        gemini_cmd = gemini.build_cmd(model)
+        gemini_cmd = gemini.build_cmd(model, json_schema=json_schema)
         if why_not or gemini_cmd is None:
             return RunResult(ok=False, result_text=why_not or "Google's Antigravity CLI is not installed.")
-        # The Claude-only arguments (schema, hook settings, MCP config, resume,
-        # max turns) have no counterpart here and are dropped - see
+        # The report schema carries over (`--json-schema`, measured on agy
+        # 1.5.31). The other Claude-only arguments (hook settings, MCP config,
+        # resume, max turns) have no counterpart here and are dropped - see
         # docs/gemini.md for what a Gemini run goes without. The write
         # guardrail is the exception: `guard_url` (hookguard.begin_gemini)
         # reaches the hook through the environment, and the hook itself is
