@@ -358,6 +358,15 @@ class Translator:
             "response":..,"error":..,"num_turns":..,
             "usage":{"input_tokens","output_tokens","thinking_tokens","cache_read_tokens","total_tokens"}}}
 
+    Read off a real build on CLI 1.5.31 (2026-12-16), and not what one would
+    guess: the result's `num_turns` counts *user* turns (1 for a whole build),
+    so the turn count is the model steps seen instead; `output_tokens` already
+    includes `thinking_tokens`; and `input_tokens` already leaves out
+    `cache_read_tokens` (`total_tokens` is input + output). The model links
+    files as `file://<cwd>/path`, a dead link on any other device, so those are
+    rewritten workspace-relative. `tests/fixtures/agy-1.5.31-stream.ndjson` is
+    that capture.
+
     `text_delta` is incremental. A reply is held and released as one message
     when its step is DONE or something else starts, so the console shows
     sentences rather than one line per token burst. A tool step's parameters
@@ -370,18 +379,28 @@ class Translator:
         self._last_text = ""
         self._session_id: Optional[str] = None
         self._turns = 0
+        # Model requests: one `agent_response` step each, DONE once.
+        self._model_steps = 0
+        self._cwd = ""
         # step_index of every tool call already told, so an ACTIVE and a DONE
         # for one step make one call.
         self._called: set = set()
 
     def _flush(self) -> list[dict]:
-        text = "".join(self._text).strip()
+        text = self._local("".join(self._text).strip())
         self._text = []
         if not text:
             return []
         self._last_text = text
         self._turns += 1
         return [{"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}]
+
+    def _local(self, text: str) -> str:
+        """`file://<workspace>/x` links made workspace-relative."""
+        if not self._cwd or "file://" not in text:
+            return text
+        root = "file://" + self._cwd.rstrip("/")
+        return text.replace(root + "/", "")
 
     def _tool(self, step: dict) -> list[dict]:
         info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
@@ -417,6 +436,7 @@ class Translator:
         if etype == "init":
             init = event.get("init") if isinstance(event.get("init"), dict) else {}
             self._session_id = event.get("conversation_id") or None
+            self._cwd = str(init.get("cwd") or "")
             tools = init.get("tools") if isinstance(init.get("tools"), list) else []
             return [{
                 "type": "system", "subtype": "init",
@@ -427,7 +447,10 @@ class Translator:
             kind = step.get("step_type")
             if kind == "agent_response":
                 self._text.append(str(step.get("text_delta") or ""))
-                return self._flush() if step.get("state") == "DONE" else []
+                if step.get("state") != "DONE":
+                    return []
+                self._model_steps += 1
+                return self._flush()
             if kind == "tool":
                 return self._tool(step)
             # user_input is the prompt coming back (the portal wrote it and
@@ -445,29 +468,21 @@ class Translator:
                     or f"Gemini run ended {result.get('status') or 'without a status'}"
                 )
             else:
-                text = str(result.get("response") or "").strip() or self._last_text
+                text = self._local(str(result.get("response") or "").strip()) or self._last_text
             self._session_id = result.get("conversation_id") or self._session_id
+            # Measured, see the class docstring: input already excludes the
+            # cache (as Claude's does) and output already includes thinking.
             cached = int(usage.get("cache_read_tokens") or 0)
-            fresh_in = int(usage.get("input_tokens") or 0)
-            spoken = int(usage.get("output_tokens") or 0)
-            thought = int(usage.get("thinking_tokens") or 0)
-            # Claude's input_tokens leaves the cached part out. Whether this
-            # CLI's does is not documented, but its own total says: if the
-            # parts only add up to it with the cache counted once, the cached
-            # tokens are inside input_tokens and are taken back out.
-            total = int(usage.get("total_tokens") or 0)
-            if cached and total and fresh_in + spoken + thought == total:
-                fresh_in = max(fresh_in - cached, 0)
             out.append({
                 "type": "result",
                 "subtype": "error_during_execution" if failed else "success",
                 "is_error": failed,
                 "result": text,
                 "session_id": self._session_id,
-                "num_turns": int(result.get("num_turns") or 0) or self._turns,
+                "num_turns": self._model_steps or self._turns,
                 "usage": {
-                    "input_tokens": fresh_in,
-                    "output_tokens": spoken + thought,
+                    "input_tokens": int(usage.get("input_tokens") or 0),
+                    "output_tokens": int(usage.get("output_tokens") or 0),
                     "cache_creation_input_tokens": 0,
                     "cache_read_input_tokens": cached,
                 },

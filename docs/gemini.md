@@ -94,4 +94,23 @@ Claude backoff when one is armed; a manual run is not.
   pseudo-terminal and carries the link and the code between it and the card;
   the CLI itself does the OAuth exchange and writes its own credentials.
 - `tests/test_gemini.py` - driven by stub CLIs that speak the real one's
-  dialect. No test reaches Google.
+  dialect. No test reaches Google, but
+  `tests/fixtures/agy-1.5.31-stream.ndjson` is a real capture and is replayed
+  through the `Translator`.
+
+## What a real run showed
+
+The first real build (2026-12-16, CLI 1.5.31, Gemini 4 Neon, about three
+minutes) ran through `worker.run_project_task` on a throwaway data dir: it
+wrote a small CLI tool and its tests, committed, wrote `.portal/report.json`,
+and the portal applied the report (summary, journal entry, stage to review)
+exactly as it does a Claude one. Three things in the stream were not what the
+docs implied, and the `Translator` follows the measurement:
+
+- `result.num_turns` counts *user* turns, so a whole build reports 1. The
+  portal counts model steps (`agent_response` steps) instead.
+- `output_tokens` already includes `thinking_tokens`, and `input_tokens`
+  already leaves out `cache_read_tokens` (`total_tokens` = input + output).
+- Between tool calls the model streams no text, only the calls; its prose
+  arrives as the final reply, and it links files as `file://<workspace>/path`,
+  which the `Translator` rewrites workspace-relative.

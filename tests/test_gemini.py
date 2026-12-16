@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+from pathlib import Path
 import tarfile
 import textwrap
 
@@ -140,20 +141,56 @@ def test_the_result_carries_the_response_and_claude_shaped_usage():
     assert result["is_error"] is False and result["subtype"] == "success"
     assert result["result"] == "All done."
     assert result["session_id"] == "conv-1"
-    # 1000 + 250 + 50 + 200 = the total, so the cached tokens were NOT inside
-    # input_tokens; thinking is output the account was charged for.
-    assert result["usage"] == {"input_tokens": 1000, "output_tokens": 300,
+    # Passed through as they come: thinking is already inside output_tokens.
+    assert result["usage"] == {"input_tokens": 1000, "output_tokens": 250,
                                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 200}
     assert result["total_cost_usd"] is None
-    assert result["num_turns"] == 3
+    # Two model replies, whatever the CLI's own (user-turn) count says.
+    assert result["num_turns"] == 2
 
 
-def test_cached_tokens_counted_inside_the_input_are_taken_back_out():
-    usage = {"input_tokens": 1200, "output_tokens": 250, "thinking_tokens": 50,
+def test_input_tokens_are_never_reduced_by_the_cache_even_with_no_thinking():
+    # The old guess subtracted the cache whenever the parts summed to the
+    # total, which a reply with no thinking always does. The CLI's input
+    # already leaves the cache out (measured), so nothing is taken back.
+    usage = {"input_tokens": 1200, "output_tokens": 300, "thinking_tokens": 0,
              "cache_read_tokens": 200, "total_tokens": 1500}
     result = translate([{"event": "result", "result": {"status": "SUCCESS", "response": "ok", "usage": usage}}])[-1]
-    assert result["usage"]["input_tokens"] == 1000
+    assert result["usage"]["input_tokens"] == 1200
+    assert result["usage"]["output_tokens"] == 300
     assert result["usage"]["cache_read_input_tokens"] == 200
+
+
+def test_the_real_cli_stream_replays_with_measured_numbers():
+    # Captured from agy 1.5.31 on Gemini 4 Neon: write a file, run it, reply.
+    path = Path(__file__).parent / "fixtures" / "agy-1.5.31-stream.ndjson"
+    out = translate([json.loads(line) for line in path.read_text().splitlines() if line.strip()])
+    calls = [c["name"] for e in out if e["type"] == "assistant"
+             for c in e["message"]["content"] if c["type"] == "tool_use"]
+    assert calls == ["write_file", "run_command"]
+    result = out[-1]
+    assert result["result"] == "hi from gemini"
+    assert result["is_error"] is False
+    # The CLI said num_turns 1; three model steps ran.
+    assert result["num_turns"] == 3
+    assert result["usage"] == {"input_tokens": 13671, "output_tokens": 259,
+                               "cache_creation_input_tokens": 0, "cache_read_input_tokens": 14241}
+
+
+def test_file_links_into_the_workspace_become_relative():
+    out = translate([
+        {"event": "init", "conversation_id": "c", "init": {"cwd": "/ws/proj", "tools": []}},
+        _step(1, "agent_response", text_delta="See [wc.py](file:///ws/proj/wc.py)."),
+        {"event": "result", "result": {"status": "SUCCESS", "usage": {},
+            "response": "Wrote [r](file:///ws/proj/.portal/report.json), not [x](file:///etc/x)."}},
+    ])
+    assert out[1]["message"]["content"][0]["text"] == "See [wc.py](wc.py)."
+    assert out[-1]["result"] == "Wrote [r](.portal/report.json), not [x](file:///etc/x)."
+
+
+def test_without_a_cwd_file_links_are_left_alone():
+    out = translate([_step(1, "agent_response", text_delta="[a](file:///ws/a)")])
+    assert out[0]["message"]["content"][0]["text"] == "[a](file:///ws/a)"
 
 
 def test_a_result_without_a_turn_count_or_response_falls_back_to_what_was_seen():
@@ -163,7 +200,15 @@ def test_a_result_without_a_turn_count_or_response_falls_back_to_what_was_seen()
         {"event": "result", "result": {"status": "SUCCESS", "response": "", "usage": {}}},
     ])
     assert out[-1]["result"] == "Only this."
-    assert out[-1]["num_turns"] == 2  # one message, one tool call
+    assert out[-1]["num_turns"] == 1  # one model step; the tool ran inside it
+
+
+def test_with_no_model_step_seen_the_turns_fall_back_to_what_was_told():
+    out = translate([
+        _step(2, "tool", tool_info={"name": "t", "parameters": {"a": 1}, "output": "x"}),
+        {"event": "result", "result": {"status": "SUCCESS", "response": "", "num_turns": 9, "usage": {}}},
+    ])
+    assert out[-1]["num_turns"] == 1
 
 
 def test_a_failed_result_carries_the_clis_error_not_the_last_message():
