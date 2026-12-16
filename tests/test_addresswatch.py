@@ -330,6 +330,56 @@ def test_an_alive_address_files_nothing(skills, monkeypatch):
     assert db.list_todos(project["id"]) == []
 
 
+def test_an_address_that_answers_again_withdraws_its_open_todo(skills, monkeypatch):
+    # The case that prompted this: a sweep ran while the uptime monitor and
+    # ntfy were restarting, and both todos sat open for two months after the
+    # services came back.
+    project = _meta_project()
+    _skill(skills, "s", "GET http://homeserver:8620/x and `homeserver:8500`")
+    monkeypatch.setattr(addresswatch, "answers", lambda *a, **k: False)
+    asyncio.run(addresswatch.run_check([skills]))
+    assert len(db.list_todos(project["id"])) == 2
+
+    monkeypatch.setattr(addresswatch, "answers", lambda host, port, **k: port == 8620)
+    result = asyncio.run(addresswatch.run_check([skills]))
+    assert result["withdrawn"] == ["homeserver:8620"]
+    assert [r["text"] for r in db.list_todos(project["id"])] == [
+        addresswatch.todo_text(addresswatch.Address("homeserver", 8500, "s", "s/SKILL.md"))
+    ]
+
+
+def test_a_second_outage_after_a_withdrawal_files_again(skills, monkeypatch):
+    project = _meta_project()
+    _skill(skills, "s", "GET http://homeserver:8620/x")
+    for up in (False, True, False):
+        monkeypatch.setattr(addresswatch, "answers", lambda *a, _up=up, **k: _up)
+        asyncio.run(addresswatch.run_check([skills]))
+    rows = db.list_todos(project["id"])
+    assert len(rows) == 1 and rows[0]["done"] == 0
+
+
+def test_a_closed_todo_is_not_withdrawn_when_the_address_answers(skills, monkeypatch):
+    project = _meta_project()
+    _skill(skills, "s", "GET http://homeserver:8620/x")
+    monkeypatch.setattr(addresswatch, "answers", lambda *a, **k: False)
+    asyncio.run(addresswatch.run_check([skills]))
+    db.set_todo_done(db.list_todos(project["id"])[0]["id"], True)
+
+    monkeypatch.setattr(addresswatch, "answers", lambda *a, **k: True)
+    assert asyncio.run(addresswatch.run_check([skills]))["withdrawn"] == []
+    rows = db.list_todos(project["id"])
+    assert len(rows) == 1 and rows[0]["done"] == 1
+
+
+def test_an_unrelated_open_todo_is_never_withdrawn(skills, monkeypatch):
+    project = _meta_project()
+    db.add_todo(project["id"], "Repoint homeserver:8620 in the docs", owner="agent")
+    _skill(skills, "s", "GET http://homeserver:8620/x")
+    monkeypatch.setattr(addresswatch, "answers", lambda *a, **k: True)
+    asyncio.run(addresswatch.run_check([skills]))
+    assert len(db.list_todos(project["id"])) == 1
+
+
 def test_no_meta_project_is_not_a_crash(skills, monkeypatch):
     _skill(skills, "s", "`homeserver:8620`")
     monkeypatch.setattr(addresswatch, "answers", lambda *a, **k: False)

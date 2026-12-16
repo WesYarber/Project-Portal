@@ -55,6 +55,14 @@ fix has to be made, and which the scheduler already treats as work an agent can
 pick up. The text carries no date, so the daily re-check folds into the same
 row rather than filing a new one each morning.
 
+A probe is one TCP connect at one moment, so a service that was restarting, or
+a box that was rebooting, when the sweep ran reads as dead. When a later sweep
+finds the address answering again, the open todo is withdrawn - deleted, not
+ticked, because nothing was done and nothing should read as done. Two such
+false alarms (an uptime monitor and an ntfy server, both up for weeks) sat on
+the list for two months before this. Only an OPEN item is withdrawn: one a
+person or agent has closed stays exactly as they left it.
+
 ## Opting out
 
 Some addresses in a skill are deliberately not services: a placeholder origin
@@ -326,6 +334,27 @@ def file_todo(address: Address) -> bool:
     return row["text"] not in before
 
 
+def withdraw_todo(address: Address) -> bool:
+    """Delete the open todo `file_todo` filed for an address that answers again.
+
+    True if one was withdrawn. Matched on the same normalized text `db.add_todo`
+    dedupes on, and only an open item: a closed one is somebody's decision.
+    """
+    try:
+        project = db.get_project_by_slug(config.META_PROJECT_SLUG)
+    except Exception:  # noqa: BLE001
+        return False
+    if project is None:
+        return False
+    key = db._todo_key(todo_text(address))
+    withdrawn = False
+    for row in db.list_todos(project["id"]):
+        if not row["done"] and db._todo_key(row["text"]) == key:
+            db.delete_todo(row["id"])
+            withdrawn = True
+    return withdrawn
+
+
 def _existing_todo_texts(project_id: int) -> set[str]:
     try:
         rows = db.list_todos(project_id)
@@ -368,12 +397,12 @@ async def run_check(roots: Optional[Iterable[Path]] = None) -> dict:
     for the worker to stop.
     """
     if not enabled():
-        return {"ok": False, "checked": 0, "alive": [], "dead": [], "ignored": [], "filed": []}
+        return {"ok": False, "checked": 0, "alive": [], "dead": [], "ignored": [], "filed": [], "withdrawn": []}
     try:
         result = await asyncio.to_thread(check, roots)
     except Exception:  # noqa: BLE001
         log.exception("Address watch failed")
-        return {"ok": False, "checked": 0, "alive": [], "dead": [], "ignored": [], "filed": []}
+        return {"ok": False, "checked": 0, "alive": [], "dead": [], "ignored": [], "filed": [], "withdrawn": []}
     filed: list[str] = []
     for address in result["dead"]:
         log.warning(
@@ -384,9 +413,17 @@ async def run_check(roots: Optional[Iterable[Path]] = None) -> dict:
                 filed.append(address.text)
         except Exception:  # noqa: BLE001
             log.exception("Could not file a todo for %s", address.text)
+    withdrawn: list[str] = []
+    for address in result["alive"]:
+        try:
+            if withdraw_todo(address):
+                withdrawn.append(address.text)
+        except Exception:  # noqa: BLE001
+            log.exception("Could not withdraw the todo for %s", address.text)
     try:
         store(result)
     except Exception:  # noqa: BLE001
         log.exception("Could not record the address sweep")
     result["filed"] = filed
+    result["withdrawn"] = withdrawn
     return result
