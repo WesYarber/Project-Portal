@@ -563,6 +563,13 @@
       Claude usage windows. (Google's older Gemini CLI stopped serving personal
       subscriptions in June 2026, which is why this is not that.){% endcall %}
     </div>
+    {% if gemini.usage %}
+    {% for group in gemini.usage %}
+    <p class="hint gemini-usage">{{ group.name }}:
+      {% for b in group.buckets %}<strong>{{ b.percent_left }}%</strong> of the {{ b.label }} left{% if b.resets_in %} <span class="muted">(refills in {{ b.resets_in }})</span>{% endif %}{% if not loop.last %} &middot; {% endif %}{% endfor %}
+    </p>
+    {% endfor %}
+    {% endif %}
     {% if gemini.notice == 'install-failed' %}
     <p class="hint"><span class="dot err"></span>The install did not finish. It downloads the CLI from Google's release server and checks it; the portal log says which step failed.</p>
     {% endif %}

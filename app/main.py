@@ -3417,6 +3417,8 @@ async def settings_page(request: Request) -> HTMLResponse:
             # its sign-in carried through the CLI's own prompt (geminilogin).
             "gemini": {
                 "status": gemini.status(),
+                # Google's allowance left; None (not shown) unless signed in.
+                "usage": gemini.usage(),
                 "pending": geminilogin.pending(),
                 "result": geminilogin.last_result(),
                 "notice": request.query_params.get("gemini") or "",

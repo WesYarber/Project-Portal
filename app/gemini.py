@@ -54,6 +54,7 @@ import subprocess
 import tarfile
 import time
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -148,8 +149,9 @@ def _run_cli(args: list[str], timeout: float = 20.0) -> Optional[subprocess.Comp
 
 def forget_probe() -> None:
     """Make the next status ask look again (after an install, sign-in or sign-out)."""
-    global _probe_cache
+    global _probe_cache, _usage_cache
     _probe_cache = None
+    _usage_cache = None
 
 
 def _probe(fresh: bool = False) -> dict:
@@ -176,6 +178,91 @@ def _probe(fresh: bool = False) -> dict:
 
 def version() -> str:
     return _probe()["version"]
+
+
+# How long a quota reading is reused. The Settings page is the only reader and
+# `agy usage` is a network round trip to Google, so a reload a few seconds
+# later does not ask again.
+USAGE_TTL_SEC = 60.0
+# (monotonic time, reading), or None when the next ask must look again.
+_usage_cache: Optional[tuple[float, Optional[list[dict]]]] = None
+
+_WINDOW_LABELS = {"5h": "five-hour limit", "weekly": "weekly limit"}
+
+
+def _until(reset: str, now: datetime) -> str:
+    """"2d 3h" / "2h 43m" / "12m" until an ISO time, or "" if there is none."""
+    try:
+        when = datetime.fromisoformat(reset.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return ""
+    if when.tzinfo is None:
+        return ""
+    secs = max(0, int((when - now).total_seconds()))
+    days, rest = divmod(secs, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f"{days}d {hours}h" if hours else f"{days}d"
+    if hours:
+        return f"{hours}h {minutes:02d}m" if minutes else f"{hours}h"
+    return f"{minutes}m"
+
+
+def parse_usage(payload: dict, now: Optional[datetime] = None) -> list[dict]:
+    """The quota groups out of `agy usage --json`, in words for the card.
+
+    Only the groups this portal spends are kept: Google's plan also carries a
+    "Claude and GPT models" allowance inside Antigravity, which no portal run
+    touches, so printing it would be a number with nothing to decide.
+    """
+    now = now or datetime.now(timezone.utc)
+    data = ((payload or {}).get("command") or {}).get("data") or {}
+    groups = []
+    for group in data.get("groups") or []:
+        name = str(group.get("name") or "")
+        if not name.lower().startswith("gemini"):
+            continue
+        buckets = []
+        for bucket in group.get("buckets") or []:
+            fraction = bucket.get("remaining_fraction")
+            if not isinstance(fraction, (int, float)) or isinstance(fraction, bool):
+                continue
+            window = str(bucket.get("window") or "")
+            buckets.append({
+                "window": window,
+                "label": _WINDOW_LABELS.get(window, str(bucket.get("name") or window)),
+                "percent_left": max(0, min(100, round(fraction * 100))),
+                "resets_in": _until(str(bucket.get("reset_time") or ""), now),
+            })
+        # Shortest window first: the five-hour limit is the one that bites.
+        buckets.sort(key=lambda b: 0 if b["window"] == "5h" else 1)
+        if buckets:
+            groups.append({"name": name, "buckets": buckets})
+    return groups
+
+
+def usage(fresh: bool = False) -> Optional[list[dict]]:
+    """How much of the Google allowance is left, or None when it cannot be read.
+
+    Asked only of a signed-in CLI: a signed-out one has no account to report
+    on. A failed read is remembered for the TTL too, so a Google outage does not
+    put a 20-second wait on every Settings load.
+    """
+    global _usage_cache
+    now = time.monotonic()
+    if not fresh and _usage_cache is not None and now - _usage_cache[0] < USAGE_TTL_SEC:
+        return _usage_cache[1]
+    reading: Optional[list[dict]] = None
+    if ready():
+        done = _run_cli(["usage", "--json"])
+        if done is not None and done.returncode == 0:
+            try:
+                reading = parse_usage(json.loads(done.stdout or ""))
+            except ValueError:
+                reading = None
+    _usage_cache = (now, reading)
+    return reading
 
 
 def _platform() -> Optional[str]:

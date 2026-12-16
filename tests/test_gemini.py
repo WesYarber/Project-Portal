@@ -905,3 +905,97 @@ async def test_only_a_claude_run_opens_a_hook_scope(monkeypatch, model, hooked):
     assert (seen["settings_json"] is not None) is hooked
     assert (seen["mcp_config"] is not None) is hooked
     assert seen["hears"] is hooked
+
+
+# ------------------------------------------------------------------- the quota
+
+# The shape of `agy usage --json` as CLI 1.5.31 printed it on 2026-12-16.
+USAGE_JSON = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+    {"name": "Gemini Models", "buckets": [
+        {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.7204,
+         "reset_time": "2026-12-21T05:43:48Z"},
+        {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.5521,
+         "reset_time": "2026-12-16T04:53:01Z"}]},
+    {"name": "Claude and GPT models", "buckets": [
+        {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+        {"id": "3p-5h", "window": "5h", "remaining_fraction": 1}]}]}}}
+
+NOW = gemini.datetime(2026, 12, 16, 2, 10, 0, tzinfo=gemini.timezone.utc)
+
+
+def test_the_quota_is_read_as_percent_left_with_the_five_hour_window_first():
+    assert gemini.parse_usage(USAGE_JSON, NOW) == [{"name": "Gemini Models", "buckets": [
+        {"window": "5h", "label": "five-hour limit", "percent_left": 55, "resets_in": "2h 43m"},
+        {"window": "weekly", "label": "weekly limit", "percent_left": 72, "resets_in": "5d 3h"}]}]
+
+
+def test_a_quota_reading_survives_odd_buckets():
+    payload = {"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+        {"window": "5h", "remaining_fraction": True},
+        {"window": "5h", "remaining_fraction": "0.5"},
+        {"window": "weekly", "remaining_fraction": 1.4, "reset_time": "not a time"},
+        {"window": "daily", "name": "Daily Limit", "remaining_fraction": -0.2,
+         "reset_time": "2026-12-16T02:10:30"}]}]}}}
+    assert gemini.parse_usage(payload, NOW)[0]["buckets"] == [
+        {"window": "weekly", "label": "weekly limit", "percent_left": 100, "resets_in": ""},
+        {"window": "daily", "label": "Daily Limit", "percent_left": 0, "resets_in": ""}]
+    assert gemini.parse_usage({}, NOW) == []
+    assert gemini.parse_usage({"command": {"data": {"groups": [{"name": "Gemini Models"}]}}}, NOW) == []
+
+
+def test_a_reset_time_reads_in_the_largest_two_units():
+    at = lambda **kw: (NOW + gemini.timedelta(**kw)).isoformat()  # noqa: E731
+    assert gemini._until(at(days=2), NOW) == "2d"
+    assert gemini._until(at(hours=3), NOW) == "3h"
+    assert gemini._until(at(hours=1, minutes=5), NOW) == "1h 05m"
+    assert gemini._until(at(minutes=12, seconds=59), NOW) == "12m"
+    assert gemini._until(at(minutes=-5), NOW) == "0m"
+
+
+def _usage_cli(fake_cli, payload=USAGE_JSON, rc=0):
+    counter = gemini.tool_dir() / "usage-asks"
+    fake_cli(f"""\
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  echo x >> "{counter}"
+  cat <<'JSON'
+{json.dumps(payload)}
+JSON
+  exit {rc}
+fi
+exit 0
+""")
+    return lambda: len(counter.read_text().splitlines()) if counter.exists() else 0
+
+
+def test_the_quota_is_only_asked_of_a_signed_in_cli_and_is_remembered(fake_cli, monkeypatch):
+    asks = _usage_cli(fake_cli)
+    assert gemini.usage() is None and asks() == 0
+    sign_in()
+    groups = gemini.usage()
+    assert [g["name"] for g in groups] == ["Gemini Models"] and asks() == 1
+    assert gemini.usage() == groups and asks() == 1
+    clock = gemini.time.monotonic()
+    monkeypatch.setattr(gemini.time, "monotonic", lambda: clock + gemini.USAGE_TTL_SEC + 1)
+    gemini.usage()
+    assert asks() == 2
+    gemini.usage(fresh=True)
+    assert asks() == 3
+
+
+def test_a_quota_the_cli_cannot_give_is_none_and_not_asked_again_at_once(fake_cli):
+    asks = _usage_cli(fake_cli, rc=1)
+    sign_in()
+    assert gemini.usage() is None and gemini.usage() is None and asks() == 1
+    gemini.binary().write_text(PRELUDE + 'if [ "$1" = "usage" ]; then echo "not json"; exit 0; fi\n')
+    assert gemini.usage(fresh=True) is None
+
+
+def test_the_settings_card_shows_the_quota_only_when_signed_in(fake_cli):
+    _usage_cli(fake_cli)
+    client = TestClient(main.app)
+    assert "of the five-hour limit left" not in client.get("/settings").text
+    sign_in()
+    page = client.get("/settings").text
+    assert "Gemini Models:" in page and "<strong>55%</strong> of the five-hour limit left" in page
+    assert "<strong>72%</strong> of the weekly limit left" in page
+    assert "Claude and GPT" not in page

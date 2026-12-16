@@ -58,8 +58,11 @@ other billing route removed (`GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`,
 environment cannot turn a subscription run into a metered one. Per Google's
 plan table: Hydrogen is on every plan; Neon and Carbon need a paid Google AI
 Pro or Ultra subscription. The allowance is a five-hour limit inside a weekly
-one, per model group; Google publishes no numbers. `agy usage` prints what is
-left.
+one, per model group; Google publishes no numbers. `agy usage --json` reports
+what is left as a fraction per window, and the Settings card shows it for the
+Gemini group (`gemini.usage()`, read at most once a minute, only while signed
+in). The plan's separate "Claude and GPT models" group inside Antigravity is
+left off the card, because no portal run spends it.
 
 Gemini runs draw on none of the Claude usage windows: the manual-run gate never
 refuses one for a full Claude window, a spend-down never reroutes one, and a
