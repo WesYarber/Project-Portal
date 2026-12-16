@@ -38,6 +38,8 @@ from app import (
     crossproject,
     daycycle,
     db,
+    gemini,
+    geminilogin,
     extapi,
     extmcp,
     extrun,
@@ -1035,6 +1037,12 @@ templates.env.globals["summary_bullet"] = db.summary_bullet
 templates.env.filters["status_badge"] = config.status_badge
 templates.env.globals["META_PROJECT_SLUG"] = config.META_PROJECT_SLUG
 templates.env.globals["MODEL_CHOICES"] = config.LIVE_MODEL_CHOICES
+# The second family in a project's agent picker, and whether it can run yet -
+# offered either way, grayed out until Settings has a login. A global rather
+# than page context because the picker is drawn by more than one route.
+templates.env.globals["gemini_picker"] = lambda: {
+    "choices": gemini.MODEL_CHOICES, "ready": gemini.ready(),
+}
 templates.env.globals["BOOT_ID"] = live.BOOT_ID
 templates.env.globals["VERIFY_DEPTH_CHOICES"] = verifydepth.DEPTH_LABELS
 templates.env.globals["media_kind"] = attachments.media_kind
@@ -1579,7 +1587,7 @@ async def update_model(slug: str, model: str = Form("")) -> RedirectResponse:
     """Set (or clear, with an empty value) this project's model override."""
     project = _get_project_or_404(slug)
     model = model.strip()
-    if model and model not in config.MODEL_VALUES:
+    if model and model not in config.MODEL_VALUES and not gemini.is_gemini(model):
         raise HTTPException(status_code=400, detail="Unknown model")
     db.update_project(project["id"], model=model or None)
     return RedirectResponse(url=f"/project/{slug}", status_code=303)
@@ -3405,6 +3413,14 @@ async def settings_page(request: Request) -> HTMLResponse:
                 "pending": claudelogin.pending(),
                 "result": claudelogin.last_result(),
             },
+            # The Google account Gemini runs are paid with (app/gemini.py), and
+            # its sign-in carried through the CLI's own prompt (geminilogin).
+            "gemini": {
+                "status": gemini.status(),
+                "pending": geminilogin.pending(),
+                "result": geminilogin.last_result(),
+                "notice": request.query_params.get("gemini") or "",
+            },
             # Same reasoning one field down: a blank memory cap is not "no cap",
             # it is a number derived from this machine, so the page has to say
             # which number rather than let someone guess.
@@ -3775,6 +3791,45 @@ async def set_project_members(
     project = _get_project_or_404(slug)
     people.set_members(project["id"], member)
     return RedirectResponse(url=f"/project/{slug}#project", status_code=303)
+
+
+# --------------------------------------------------------------------------
+# Gemini account (see app/gemini.py, app/geminilogin.py): install Google's CLI
+# and sign it in, both from the Settings card. Every step blocks on a child
+# process, so each runs off the event loop.
+# --------------------------------------------------------------------------
+
+@app.post("/settings/gemini/install")
+async def gemini_install() -> RedirectResponse:
+    ok, detail = await asyncio.to_thread(gemini.install)
+    if not ok:
+        log.warning("Gemini CLI install failed: %s", detail)
+    notice = "installed" if ok else "install-failed"
+    return RedirectResponse(url=f"/settings?gemini={notice}#gemini-account", status_code=303)
+
+
+@app.post("/settings/gemini/login/start")
+async def gemini_login_start() -> RedirectResponse:
+    await asyncio.to_thread(geminilogin.begin)
+    return RedirectResponse(url="/settings#gemini-account", status_code=303)
+
+
+@app.post("/settings/gemini/login/finish")
+async def gemini_login_finish(code: str = Form("")) -> RedirectResponse:
+    await asyncio.to_thread(geminilogin.finish, code)
+    return RedirectResponse(url="/settings#gemini-account", status_code=303)
+
+
+@app.post("/settings/gemini/login/cancel")
+async def gemini_login_cancel() -> RedirectResponse:
+    await asyncio.to_thread(geminilogin.cancel)
+    return RedirectResponse(url="/settings#gemini-account", status_code=303)
+
+
+@app.post("/settings/gemini/sign-out")
+async def gemini_sign_out() -> RedirectResponse:
+    await asyncio.to_thread(geminilogin.sign_out)
+    return RedirectResponse(url="/settings#gemini-account", status_code=303)
 
 
 # --------------------------------------------------------------------------

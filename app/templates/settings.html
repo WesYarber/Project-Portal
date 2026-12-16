@@ -537,6 +537,71 @@
   </div>
   {% endif %}
 
+  <!-- A second agent a project can be put on: Google's Gemini CLI, paid for by
+       the Google account signed in here. Install and sign-in both happen on
+       this card. See app/gemini.py and app/geminilogin.py. -->
+  <h2 id="gemini-account">Gemini account</h2>
+  <div class="card">
+    <div class="status-line" style="border:0;padding:0;margin:0;">
+      {% if gemini.status.state == 'ok' %}
+      <span><span class="dot ok"></span>signed in</span>
+      <span class="muted">Gemini CLI {{ gemini.status.version }} &middot; pick a Gemini model in a project's agent menu</span>
+      {% elif gemini.status.state == 'signed_out' %}
+      <span><span class="dot warn"></span>not signed in</span>
+      <span class="muted">Gemini CLI {{ gemini.status.version }} is installed</span>
+      {% else %}
+      <span><span class="dot warn"></span>Gemini CLI not installed</span>
+      {% endif %}
+      {% call info() %}A project can run on Google's Gemini instead of Claude: set
+      it per project, in that project's agent menu. Runs go through Google's own
+      Gemini CLI and are paid for by the Google account signed in here, so a
+      Google AI Pro or Ultra subscription is what sets the daily allowance
+      (1,500 model requests a day on Pro, 2,000 on Ultra, as of CLI 0.74). No
+      API key is used, so nothing is billed per token. Gemini runs do not count
+      against the Claude usage windows.{% endcall %}
+    </div>
+    {% if gemini.notice == 'install-failed' %}
+    <p class="hint"><span class="dot err"></span>The install did not finish. It needs bun and a connection to the npm registry; the portal log has the installer's words.</p>
+    {% endif %}
+    {% if gemini.result and not gemini.result.ok %}
+    <p class="hint"><span class="dot err"></span>{{ gemini.result.error }}</p>
+    {% elif gemini.result and gemini.result.ok and gemini.status.state == 'ok' %}
+    <p class="hint"><span class="dot ok"></span>Signed in. Gemini models can be picked on any project now.</p>
+    {% endif %}
+    {% if gemini.status.state == 'missing' %}
+    <form method="post" action="/settings/gemini/install" class="button-row">
+      <button type="submit">install the Gemini CLI</button>
+    </form>
+    {% elif gemini.pending %}
+    <p class="hint">Open the sign-in link (any device works), choose the Google
+      account that has your subscription, then paste the code Google shows you.
+      The link is good for about five minutes.</p>
+    <div class="button-row">
+      <a class="btn" href="{{ gemini.pending.url }}" target="_blank" rel="noopener">open the Google sign-in page</a>
+    </div>
+    <form id="gemini-login-cancel" method="post" action="/settings/gemini/login/cancel"></form>
+    <form method="post" action="/settings/gemini/login/finish" class="button-row">
+      <input type="text" name="code" placeholder="paste the code here" autocomplete="off" style="flex:1;min-width:12rem;">
+      <button type="submit">finish sign-in</button>
+      <button type="submit" form="gemini-login-cancel" class="secondary">cancel</button>
+    </form>
+    {% else %}
+    <div class="button-row">
+      <form method="post" action="/settings/gemini/login/start">
+        <button type="submit">{{ 'sign in again' if gemini.status.state == 'ok' else 'sign in with Google' }}</button>
+      </form>
+      <form method="post" action="/settings/gemini/install">
+        <button type="submit" class="secondary">update the CLI</button>
+      </form>
+      {% if gemini.status.state == 'ok' %}
+      <form method="post" action="/settings/gemini/sign-out" onsubmit="return confirm('Sign Gemini out? Projects on a Gemini model stop running until you sign in again.')">
+        <button type="submit" class="secondary">sign out</button>
+      </form>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+
   <h2 id="budget">Today's budget</h2>
   <div class="card">
     <div class="status-line" style="border:0;padding:0;margin:0;">

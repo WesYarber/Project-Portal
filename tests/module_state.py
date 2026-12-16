@@ -51,6 +51,8 @@ RESET: tuple[tuple[str, str], ...] = (
     ("app.ask", "_TASKS"),
     ("app.claudelogin", "_last_result"),
     ("app.claudelogin", "_pending"),
+    ("app.geminilogin", "_last_result"),
+    ("app.geminilogin", "_session"),
     ("app.hookguard", "_SCOPES"),
     ("app.midrun", "_HOLDS"),
     ("app.inquiry", "_ASKED"),

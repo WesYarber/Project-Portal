@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
-from app import limits
+from app import gemini, limits
 
 # "All the way used up". Deliberately not the 95% the scheduler's own fallback
 # uses: that one is a forecast, and this is a refusal of a person's request.
@@ -80,6 +80,9 @@ def refusal(model: str = "", snapshot: Optional[dict] = None) -> Optional[Refusa
     fallback); its per-model window is checked alongside the account-wide
     ones. Empty checks the account-wide windows only.
     """
+    if gemini.is_gemini(model):
+        # Every window read here is a Claude one, and a Gemini run draws on none.
+        return None
     snap = limits.cached() if snapshot is None else snapshot
     if not snap.get("ok") or snap.get("stale"):
         return None

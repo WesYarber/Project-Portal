@@ -220,6 +220,14 @@
         {% for value, label in MODEL_CHOICES %}
         <option value="{{ value }}" {{ 'selected' if value == project.model else '' }}>{{ label }}</option>
         {% endfor %}
+        {# Gemini runs on a different account (Settings > Gemini account).
+           Listed even before that is set up, grayed out, so the option is
+           findable; a project already on one keeps it selectable. #}
+        {% set gem = gemini_picker() %}
+        {% for value, label in gem.choices %}
+        <option value="{{ value }}" {{ 'selected' if value == project.model else '' }}
+          {{ 'disabled' if not gem.ready and value != project.model else '' }}>{{ label }}{{ '' if gem.ready else ' (set up in Settings)' }}</option>
+        {% endfor %}
       </select>
     </form>
     {# Scheduled runs only - "run agent now" ignores every cap, including this

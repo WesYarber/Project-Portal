@@ -14,7 +14,7 @@ from string import Template
 from typing import Callable, Optional
 
 from app import (
-    addresswatch, agent_runner, apiretry, claudeapp, cliauth, config, crashloop, daycycle, db, hookguard, journalfile,
+    addresswatch, agent_runner, apiretry, claudeapp, cliauth, config, crashloop, daycycle, db, gemini, hookguard, journalfile,
     limitpause, limits, manualqueue, memory, midrun, mirror, modelwatch, nodes, notes, notify, oneoff, orphans,
     pacing, people,
     portalmcp, preview, pricing, proof, quiet,
@@ -1688,8 +1688,11 @@ async def run_project_task(
             on_event=_live_logger(run_id, fresh=not resume_session), run_id=run_id,
             resume_session=resume_session,
             json_schema=report_schema.schema_json(),
-            settings_json=_guard_settings(run_id, project),
-            mcp_config=_mcp_config(run_id, project, task),
+            # Not even built for a Gemini run: opening a hook scope the CLI
+            # will never call into makes the page offer a pause that can never
+            # engage (`hookguard.hears_midrun`).
+            settings_json=None if gemini.is_gemini(model) else _guard_settings(run_id, project),
+            mcp_config=None if gemini.is_gemini(model) else _mcp_config(run_id, project, task),
             # One agent per workspace, enforced by the kernel rather than by the
             # runs table. See app/worklock.py.
             lock_dir=workspace,

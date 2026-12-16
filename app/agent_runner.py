@@ -14,7 +14,7 @@ from string import Template
 from typing import Awaitable, Callable, Optional
 
 from app import (
-    apiretry, attachments, config, crossproject, db, headroom, journalfile, limits,
+    apiretry, attachments, config, crossproject, db, gemini, headroom, journalfile, limits,
     memory, midrun, notes, orphans, people, portalmcp, promptbudget, proposals, qdedupe, runlimit,
     cliauth, runlog, spawnauth, strays, subprojects, todos, unparsedreport, verifydepth,
     worklock,
@@ -412,7 +412,12 @@ def resolve_model(project: Optional[sqlite3.Row], task: str = "") -> str:
     # as asked whenever there is no spend-down and no usage pressure.
     from app import pacing  # local import: pacing imports config/db/limits, not this module
 
-    routed, spend_why = pacing.route_for_spend(configured_model(project, task), task)
+    configured = configured_model(project, task)
+    if gemini.is_gemini(configured):
+        # A Gemini model is paid for by a different account entirely: there is
+        # no Claude window to spend down onto it and none to fall back from.
+        return configured
+    routed, spend_why = pacing.route_for_spend(configured, task)
     model, fallback_why = limits.model_fallback(routed)
     reasons = [r for r in (spend_why, fallback_why) if r]
     if reasons:
@@ -430,7 +435,10 @@ def configured_model(project: Optional[sqlite3.Row], task: str = "") -> str:
             override = (project["model"] or "").strip()
         except (IndexError, KeyError):  # row from a pre-migration query
             override = ""
-        if override in config.MODEL_VALUES:
+        # A Gemini model is a per-project choice only. The global default also
+        # drives one-off tasks, reflects and follow-ups, which lean on Claude
+        # CLI features (session resume, the report tool) Gemini runs lack.
+        if override in config.MODEL_VALUES or gemini.is_gemini(override):
             return override
     global_model = (db.get_setting("worker_model") or "").strip()
     if global_model in config.MODEL_VALUES:
@@ -1277,6 +1285,17 @@ def _hit_a_usage_limit(
     return _looks_rate_limited(result_text) or _looks_rate_limited(stderr)
 
 
+def _gemini_failure_text(returncode: Optional[int], result_text: str, stderr: str) -> str:
+    """Why a Gemini run failed, leading with the two causes a person can act on."""
+    detail = (result_text or "").strip() or " ".join((stderr or "").split())[-400:]
+    if gemini.looks_like_auth_failure(returncode, result_text, stderr):
+        words = "Gemini is no longer signed in - sign in again under Settings > Gemini account."
+        return f"{words} ({detail})" if detail else words
+    if gemini.looks_out_of_quota(result_text, stderr):
+        return f"Gemini's quota for this Google account is used up for now. ({detail})"
+    return detail or f"The Gemini CLI exited with code {returncode} and said nothing."
+
+
 # stream-json emits one JSON object per line, and a line carrying a big tool
 # result can be far past asyncio's default 64 KiB StreamReader limit.
 STREAM_LINE_LIMIT = 16 * 1024 * 1024
@@ -1463,11 +1482,25 @@ async def run_claude(
     # accidentally re-apply the last run's status/questions.
     stale_report = cwd / ".portal" / "report.json"
     stale_report.unlink(missing_ok=True)
-    cmd = build_cmd(
-        model, max_turns, resume_session,
-        max_budget_usd=_configured_budget_usd(), json_schema=json_schema,
-        settings_json=settings_json, mcp_config=mcp_config,
-    )
+    on_gemini = gemini.is_gemini(model)
+    if on_gemini:
+        # Refused before anything is spawned, with the words that say where to
+        # fix it: a CLI that is missing or signed out fails every run the same
+        # way, and the Settings card is the only place that changes.
+        why_not = gemini.unavailable_reason()
+        gemini_cmd = gemini.build_cmd(model)
+        if why_not or gemini_cmd is None:
+            return RunResult(ok=False, result_text=why_not or "The Gemini CLI is not installed.")
+        # The Claude-only arguments (schema, hook settings, MCP config, resume,
+        # max turns) have no counterpart here and are dropped - see
+        # docs/gemini.md for what a Gemini run goes without.
+        cmd = gemini_cmd
+    else:
+        cmd = build_cmd(
+            model, max_turns, resume_session,
+            max_budget_usd=_configured_budget_usd(), json_schema=json_schema,
+            settings_json=settings_json, mcp_config=mcp_config,
+        )
     # Two wrappers, and the nesting is load-bearing.
     #
     # Outermost: each run gets its own memory-capped cgroup scope where the
@@ -1494,12 +1527,16 @@ async def run_claude(
     # of what one of its own runs costs that window - which is what decides
     # whether a run is started into a window too full to finish in. See
     # app/headroom.py.
-    headroom.stamp_start(run_id)
+    #
+    # Not for a Gemini run: it spends none of that window, and a pair of
+    # readings around it would be averaged in as "a run costs nothing".
+    if not on_gemini:
+        headroom.stamp_start(run_id)
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
-            env=_extra_env(),
+            env=gemini.spawn_env(_extra_env()) if on_gemini else _extra_env(),
             # The prompt goes in here rather than in argv - see build_cmd. The
             # CLI reads it to EOF, so the pipe must be closed once written or
             # the run hangs before it starts.
@@ -1542,14 +1579,18 @@ async def run_claude(
     # first time the CLI emitted an event while we were still filling stdin.
     feeder = asyncio.create_task(_feed_prompt(proc, prompt))
     try:
-        return await _supervise(proc, cwd, run_id, on_event, timeout_min, len(prompt), leased)
+        return await _supervise(
+            proc, cwd, run_id, on_event, timeout_min, len(prompt), leased,
+            translator=gemini.Translator() if on_gemini else None,
+        )
     finally:
         feeder.cancel()
         # Closes the pair opened before the spawn. In the `finally` so a run
         # that timed out, was canceled or blew up still contributes its
         # measurement - those are the expensive runs, and leaving them out
         # would measure only the ones that went well.
-        headroom.stamp_end(run_id)
+        if not on_gemini:
+            headroom.stamp_end(run_id)
         _forget(run_id)
         # The agent has exited, so anything still in its scope is something it
         # detached and meant to outlive it - a preview server, a tunnel. Move
@@ -1607,7 +1648,10 @@ async def _supervise(
     timeout_min: int,
     prompt_bytes: int = 0,
     leased: bool = False,
+    translator: Optional["gemini.Translator"] = None,
 ) -> RunResult:
+    """`translator` is set for a run on the Gemini CLI: its events are re-told
+    in Claude's shapes at the pipe, so everything below reads one dialect."""
     parsed: dict = {}
     raw_parts: list[str] = []
     raw_len = 0
@@ -1634,10 +1678,11 @@ async def _supervise(
             event = runlog.parse_line(text)
             if event is None:
                 continue
-            if event.get("type") == "result":
-                parsed = event
-            retries.observe(event)
-            await _emit(on_event, event, runlog.render_event(event))
+            for event in (translator.feed(event) if translator is not None else [event]):
+                if event.get("type") == "result":
+                    parsed = event
+                retries.observe(event)
+                await _emit(on_event, event, runlog.render_event(event))
 
     async def read_stderr() -> bytes:
         assert proc.stderr is not None
@@ -1710,12 +1755,22 @@ async def _supervise(
     # An expired login is checked first and wins: "this login reached its time
     # limit" holds both "limit" and "reach", and read as a usage limit it armed
     # a flat hour's backoff that also swallowed manual runs (app/cliauth.py).
-    auth_failed = failed and cliauth.looks_like_auth_failure(result_text, stderr)
-    rate_limited = failed and not auth_failed and _hit_a_usage_limit(retries, result_text, stderr)
-    if auth_failed:
-        cliauth.note_failure(result_text or stderr)
-    elif not failed:
-        cliauth.note_ok()
+    if translator is not None:
+        # A Gemini run says nothing about the Claude login or the Claude
+        # allowance, so it must neither arm nor clear the holds built on them:
+        # a Gemini success clearing an expired-Claude-login hold would send
+        # every scheduled run back into the wall. Its own two failures are put
+        # into words on the run instead.
+        auth_failed = rate_limited = False
+        if failed:
+            result_text = _gemini_failure_text(proc.returncode, result_text, stderr)
+    else:
+        auth_failed = failed and cliauth.looks_like_auth_failure(result_text, stderr)
+        rate_limited = failed and not auth_failed and _hit_a_usage_limit(retries, result_text, stderr)
+        if auth_failed:
+            cliauth.note_failure(result_text or stderr)
+        elif not failed:
+            cliauth.note_ok()
 
     report, report_source = _pick_report(parsed, cwd)
     if report_source in ("structured", "recovered"):

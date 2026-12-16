@@ -63,6 +63,11 @@ Two things, and `deploy/setup.py` prints both under `human`:
    that only resolves on the server makes all of them dead links. If the system
    hostname is not what a phone would type, set `host` in `portal.toml`.
 
+A project can also be put on Google's Gemini instead of Claude, paid for by a
+Google account signed in under **Settings > Gemini account** (the card installs
+Google's CLI and walks the sign-in). That login is a browser flow too, and like
+the Claude one it is the person's to do. See `docs/gemini.md`.
+
 ## Configuration
 
 Everything is optional. Copy `portal.example.toml` to `portal.toml` beside it
