@@ -412,12 +412,10 @@ def resolve_model(project: Optional[sqlite3.Row], task: str = "") -> str:
     # as asked whenever there is no spend-down and no usage pressure.
     from app import pacing  # local import: pacing imports config/db/limits, not this module
 
-    configured = configured_model(project, task)
-    if gemini.is_gemini(configured):
-        # A Gemini model is paid for by a different account entirely: there is
-        # no Claude window to spend down onto it and none to fall back from.
-        return configured
-    routed, spend_why = pacing.route_for_spend(configured, task)
+    # A Gemini model passes through both untouched - it has no spend rank and
+    # no stand-in, being paid for by a different account entirely
+    # (tests/test_gemini.py pins that a spend-down leaves it alone).
+    routed, spend_why = pacing.route_for_spend(configured_model(project, task), task)
     model, fallback_why = limits.model_fallback(routed)
     reasons = [r for r in (spend_why, fallback_why) if r]
     if reasons:

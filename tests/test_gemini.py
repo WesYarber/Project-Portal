@@ -131,6 +131,12 @@ def test_an_error_event_is_shown_and_backs_a_wordless_failure():
     assert out[-1]["result"] == "RESOURCE_EXHAUSTED"
 
 
+def test_a_tool_that_succeeds_in_silence_is_not_given_failure_words():
+    out = translate([{"type": "tool_result", "tool_id": "t", "status": "success", "output": ""}])
+    assert out[0]["message"]["content"][0] == {
+        "type": "tool_result", "tool_use_id": "t", "content": "", "is_error": False}
+
+
 def test_unknown_events_are_dropped():
     assert translate([{"type": "telemetry", "x": 1}, {"nothing": True}]) == []
 
@@ -310,6 +316,14 @@ async def test_a_dead_login_mid_flight_is_named_and_leaves_the_claude_login_alon
 
 
 @pytest.mark.asyncio
+async def test_the_clis_auth_exit_code_is_enough_on_its_own(tmp_path, fake_cli):
+    fake_cli('cat > /dev/null\necho "something went wrong" >&2\nexit 41\n')
+    sign_in()
+    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-pro", timeout_min=1)
+    assert result.result_text.startswith("Gemini is no longer signed in")
+
+
+@pytest.mark.asyncio
 async def test_a_spent_quota_is_named_and_is_not_a_claude_limit(tmp_path, fake_cli):
     fake_cli("cat > /dev/null\n" + emit([
         {"type": "init", "session_id": "s", "model": "m"},
@@ -433,13 +447,14 @@ def test_a_code_with_a_space_in_it_is_not_sent(login_cli):
     assert result["ok"] is False and "on its own" in result["error"]
     # Neither of the CLI's two attempts was spent: the first link is still live.
     assert geminilogin.pending()["url"].endswith("state=first&client_id=x")
-    assert geminilogin.finish("") ["ok"] is False
+    assert geminilogin.finish("")["ok"] is False
+    assert geminilogin.pending()["url"].endswith("state=first&client_id=x")
 
 
 def test_a_link_past_the_clis_own_timeout_is_gone(login_cli):
     geminilogin.begin()
     proc = geminilogin._session["proc"]  # noqa: SLF001
-    created = geminilogin._session["created_at"]  # noqa: SLF001
+    created = geminilogin._session["created_at"] = 1000.0  # noqa: SLF001
     assert geminilogin.pending(now=created + geminilogin.PENDING_TTL_SEC) is not None
     assert geminilogin.pending(now=created + geminilogin.PENDING_TTL_SEC + 1) is None
     assert proc.poll() is not None
@@ -460,6 +475,31 @@ def test_begin_replaces_a_sign_in_already_in_progress(login_cli):
     geminilogin.begin()
     assert first.poll() is not None
     assert geminilogin._session["proc"] is not first  # noqa: SLF001
+
+
+def test_begin_takes_the_newest_link_when_the_cli_printed_more_than_one(fake_cli, monkeypatch):
+    monkeypatch.setattr(geminilogin, "LINK_WAIT_SEC", 10.0)
+    fake_cli(
+        "printf 'https://accounts.google.com/o/oauth2/v2/auth?state=stale\\n'\n"
+        "printf 'https://accounts.google.com/o/oauth2/v2/auth?state=live\\n'\n"
+        "printf 'Enter the authorization code: '\nread code\n"
+    )
+    try:
+        assert geminilogin.begin()["url"].endswith("state=live")
+    finally:
+        geminilogin.cancel()
+
+
+def test_a_cli_that_quit_on_its_own_is_no_longer_pending(fake_cli, monkeypatch):
+    monkeypatch.setattr(geminilogin, "LINK_WAIT_SEC", 10.0)
+    fake_cli(
+        "printf 'https://accounts.google.com/o/oauth2/v2/auth?state=x\\n'\n"
+        "printf 'Enter the authorization code: '\nsleep 1\n"
+    )
+    assert geminilogin.begin()["ok"] is True
+    geminilogin._session["proc"].wait(timeout=10)  # noqa: SLF001
+    assert geminilogin.pending() is None
+    assert "expired" in geminilogin.finish("good")["error"]
 
 
 def test_begin_without_the_cli_says_where_to_get_it():
