@@ -1,21 +1,36 @@
 """Gemini as a second agent a project can run on, through Google's own CLI.
 
-A run on a Gemini model is `gemini` in headless mode where a Claude run is
-`claude -p`: same workspace, same prompt on stdin, same wall clock, same lease
-on the checkout. What pays for it is the Google account signed in on the
-Settings card (a Google AI Pro or Ultra subscription raises the CLI's daily
-request quota; see docs/gemini.md), so nothing here ever reads or sets a Gemini
-API key - a key would move the person from a flat subscription onto a meter,
-which this portal never does without being asked.
+A run on a Gemini model is `agy` (the Antigravity CLI) in headless mode where a
+Claude run is `claude -p`: same workspace, same prompt on stdin, same wall
+clock, same lease on the checkout. What pays for it is the Google account
+signed in on the Settings card - a Google AI Pro or Ultra subscription - so
+nothing here ever reads or sets a Gemini API key: a key would move the person
+from a flat subscription onto a meter, which this portal never does without
+being asked.
+
+**Why `agy` and not the Gemini CLI.** This module first drove
+`@google/gemini-cli`. Google stopped serving consumer accounts (free, AI Pro,
+AI Ultra) through that client on 2026-06-18: a signed-in run dies with "This
+client is no longer supported for Gemini Code Assist for individuals. ...
+migrate to the Antigravity suite". The Antigravity CLI is the replacement, and
+the only way a subscription reaches the current models (Gemini 4 Neon, Carbon,
+Hydrogen). Google's FAQ permits exactly this use - "running the unmodified
+Antigravity CLI in headless mode (`agy -p`) - including calling it as a tool or
+subagent from another harness" - and forbids the thing this module never does:
+handling the account's OAuth tokens outside the CLI.
 
 Three things are this module's whole job:
 
-- **Where the CLI is.** The portal installs its own copy under
-  `data/tools/gemini` with bun (the CLI is a Node program, and bun runs it), and
-  gives it its own home directory there, so the login, the CLI's settings and
-  its session files are all portal state under `data/` and nothing is written
-  into the person's own `~/.gemini`.
-- **The argv and environment of a run** (`build_cmd`, `spawn_env`).
+- **Where the CLI is.** The portal downloads its own copy of the binary to
+  `data/tools/antigravity/agy` (Google's release manifest, checksum verified).
+  An `agy` that happens to be on PATH is ignored. The CLI has no setting that
+  moves its state, so its login and settings are where it puts them for this
+  user: `~/.gemini/antigravity-cli` (the token in the system keyring where
+  there is one, a file there where there is not). Pointing `$HOME` somewhere
+  else for the run would also move git's, ssh's and bun's idea of home for
+  every command the agent runs, which is worse.
+- **The argv, environment and stdin of a run** (`build_cmd`, `spawn_env`,
+  `stdin_payload`).
 - **Translating its event stream** (`Translator`). The CLI's `stream-json` is
   its own dialect; everything downstream of the spawn - the live console, the
   run log, the result fields - reads Claude's. Translating at the pipe keeps
@@ -23,17 +38,22 @@ Three things are this module's whole job:
 
 What a Gemini run does NOT have yet, on purpose rather than by oversight, is
 listed in docs/gemini.md: the PreToolUse guardrail, the mid-run question
-channel, the schema-validated report tool and session resume are all Claude
-CLI features with no port here yet. The report arrives the way the agent
-contract already allows for any agent without the tool: `.portal/report.json`.
+channel, the schema-validated report tool and session resume are all wired for
+the Claude CLI only. The report arrives the way the agent contract already
+allows for any agent without the tool: `.portal/report.json`.
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import logging
 import os
-import shutil
+import platform
 import subprocess
+import tarfile
+import time
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
@@ -43,32 +63,44 @@ log = logging.getLogger("portal.gemini")
 
 # (value, label) pairs for the project page's agent picker. The values are the
 # portal's own aliases and are what lands in `projects.model` and `runs.model`;
-# `cli_model` turns one into the CLI's alias at the spawn boundary. The CLI's
-# aliases rather than pinned ids, because which Pro and Flash an account can
-# reach is something the CLI works out from the login and this portal cannot.
+# `cli_model` turns one into the CLI's slug at the spawn boundary. The CLI
+# refuses an unknown slug outright (exit 1, status ERROR) rather than falling
+# back, so a slug Google retires shows up as a failed run that names it.
 MODEL_CHOICES: list[tuple[str, str]] = [
-    ("gemini-pro", "Gemini Pro"),
-    ("gemini-flash", "Gemini Flash"),
-    ("gemini-auto", "Gemini (auto)"),
+    ("gemini-neon", "Gemini 4 Neon"),
+    ("gemini-carbon", "Gemini 4 Carbon"),
+    ("gemini-hydrogen", "Gemini 4 Hydrogen"),
 ]
 MODEL_VALUES = [value for value, _ in MODEL_CHOICES]
-_CLI_ALIASES = {"gemini-pro": "pro", "gemini-flash": "flash", "gemini-auto": "auto"}
+# Each at the "high" reasoning level, which every one of the three has.
+_CLI_SLUGS = {
+    "gemini-neon": "gemini-4-neon-high",
+    "gemini-carbon": "gemini-4-carbon-high",
+    "gemini-hydrogen": "gemini-4-hydrogen-high",
+}
 
-PACKAGE = "@google/gemini-cli"
+# Google's release server for the CLI, as read out of its own installer
+# (https://antigravity.google/cli/install.sh): a manifest per platform naming
+# the version, the tarball and its SHA-512.
+MANIFEST_BASE = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests"
+# The one member of the tarball that is wanted.
+_TAR_MEMBER = "antigravity"
 
-# The CLI's own exit code for "no usable login" in headless mode (read out of
-# 0.74.0: "Manual authorization is required but the current session is
-# non-interactive").
-AUTH_EXIT_CODE = 41
+# How long a reading of "installed? signed in? which version?" is reused. Every
+# project page asks (the agent picker grays Gemini out when it is not ready),
+# and the answer costs two short subprocesses.
+PROBE_TTL_SEC = 30.0
+# (monotonic time, reading), or None when the next ask must look again.
+_probe_cache: Optional[tuple[float, dict]] = None
 
 
 def is_gemini(model: Optional[str]) -> bool:
-    return (model or "").strip() in _CLI_ALIASES
+    return (model or "").strip() in _CLI_SLUGS
 
 
 def cli_model(alias: str) -> str:
-    """The value handed to `gemini -m` for one of this portal's aliases."""
-    return _CLI_ALIASES.get(alias, alias)
+    """The value handed to `agy --model` for one of this portal's aliases."""
+    return _CLI_SLUGS.get(alias, alias)
 
 
 def label(model: str) -> str:
@@ -78,136 +110,167 @@ def label(model: str) -> str:
 # --- where it lives ----------------------------------------------------------
 
 def tool_dir() -> Path:
-    return config.DATA_DIR / "tools" / "gemini"
+    return config.DATA_DIR / "tools" / "antigravity"
 
 
-def home_dir() -> Path:
-    """The directory the CLI is told is $HOME (`GEMINI_CLI_HOME`)."""
-    return tool_dir() / "home"
-
-
-def credentials_path() -> Path:
-    return home_dir() / ".gemini" / "oauth_creds.json"
-
-
-def _settings_path() -> Path:
-    return home_dir() / ".gemini" / "settings.json"
-
-
-def _script() -> Path:
-    return tool_dir() / "node_modules" / ".bin" / "gemini"
-
-
-def _bun() -> Optional[str]:
-    return shutil.which("bun") or shutil.which("bun", path=str(Path.home() / ".bun" / "bin"))
+def binary() -> Path:
+    return tool_dir() / "agy"
 
 
 def launcher() -> Optional[list[str]]:
     """The argv prefix that starts the CLI, or None when it is not installed.
 
-    Only the portal's own copy counts. A `gemini` that happens to be on PATH
-    is somebody's interactive install with its own login and settings, and a
-    run quietly riding it would be billed to whatever that login is.
+    Only the portal's own copy counts: an `agy` on PATH is not looked for.
     """
-    bun = _bun()
-    script = _script()
-    if bun is None or not script.exists():
+    path = binary()
+    if not path.is_file() or not os.access(path, os.X_OK):
         return None
-    return [bun, str(script)]
+    return [str(path)]
 
 
 def installed() -> bool:
     return launcher() is not None
 
 
-def version() -> str:
+def _run_cli(args: list[str], timeout: float = 20.0) -> Optional[subprocess.CompletedProcess]:
+    argv = launcher()
+    if argv is None:
+        return None
     try:
-        meta = json.loads(
-            (tool_dir() / "node_modules" / "@google" / "gemini-cli" / "package.json").read_text()
-        )
-        return str(meta.get("version") or "")
-    except (OSError, ValueError):
-        return ""
-
-
-def install(timeout: float = 300.0) -> tuple[bool, str]:
-    """Install (or update) the CLI into `tool_dir()` with bun. (ok, detail)."""
-    bun = _bun()
-    if bun is None:
-        return False, "bun is not installed on this machine, and the Gemini CLI needs it (or Node) to run."
-    tool_dir().mkdir(parents=True, exist_ok=True)
-    try:
-        done = subprocess.run(
-            [bun, "add", f"{PACKAGE}@latest"],
-            cwd=str(tool_dir()), capture_output=True, text=True, timeout=timeout,
+        return subprocess.run(
+            argv + args, capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL, env=spawn_env(os.environ.copy()),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, f"bun add did not finish: {exc}"
-    if done.returncode != 0 or not _script().exists():
-        tail = (done.stderr or done.stdout or "").strip().splitlines()[-3:]
-        return False, "bun add failed: " + " / ".join(tail)
-    return True, f"Gemini CLI {version()} installed"
+        log.warning("agy %s did not finish: %s", " ".join(args), exc)
+        return None
 
 
-def ensure_home() -> None:
-    """Create the CLI's home and pin its login method to "sign in with Google".
+def forget_probe() -> None:
+    """Make the next status ask look again (after an install, sign-in or sign-out)."""
+    global _probe_cache
+    _probe_cache = None
 
-    Without the pin an interactive start opens a which-login-method dialog
-    instead of printing the sign-in link, and the Settings card has nothing to
-    show. Only that one key is ours; anything else in the file is kept.
+
+def _probe(fresh: bool = False) -> dict:
+    """{"installed", "signed_in", "version"}, asked of the CLI itself.
+
+    `agy login --status` exits 0 when signed in and 1 otherwise. It is asked
+    rather than a credentials file being looked for, because where the token
+    is kept depends on the machine (keyring or file) and is the CLI's business.
     """
-    path = _settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    global _probe_cache
+    now = time.monotonic()
+    if not fresh and _probe_cache is not None and now - _probe_cache[0] < PROBE_TTL_SEC:
+        return _probe_cache[1]
+    reading = {"installed": installed(), "signed_in": False, "version": ""}
+    if reading["installed"]:
+        done = _run_cli(["--version"])
+        if done is not None and done.returncode == 0:
+            reading["version"] = (done.stdout or "").strip().splitlines()[-1] if done.stdout.strip() else ""
+        done = _run_cli(["login", "--status"])
+        reading["signed_in"] = done is not None and done.returncode == 0
+    _probe_cache = (now, reading)
+    return reading
+
+
+def version() -> str:
+    return _probe()["version"]
+
+
+def _platform() -> Optional[str]:
+    """The release server's name for this machine, or None if it has no build."""
+    system = {"Linux": "linux", "Darwin": "darwin"}.get(platform.system())
+    arch = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}.get(
+        platform.machine().lower()
+    )
+    if system is None or arch is None:
+        return None
+    return f"{system}_{arch}"
+
+
+def _fetch(url: str, timeout: float) -> bytes:
+    with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310 - a fixed https URL
+        return response.read()
+
+
+def install(timeout: float = 600.0) -> tuple[bool, str]:
+    """Install (or update) the CLI into `tool_dir()`. (ok, detail).
+
+    Google's installer is a shell script that fetches a manifest, downloads the
+    tarball it names, checks the SHA-512 and copies one binary out. This does
+    the same four steps and skips the fifth (`agy install`, which edits the
+    person's shell profile to put it on PATH - the portal never needs that).
+    """
+    name = _platform()
+    if name is None:
+        return False, f"Google publishes no Antigravity CLI for {platform.system()} {platform.machine()}."
     try:
-        settings = json.loads(path.read_text())
-        if not isinstance(settings, dict):
-            settings = {}
-    except (OSError, ValueError):
-        settings = {}
-    security = settings.get("security") if isinstance(settings.get("security"), dict) else {}
-    auth = security.get("auth") if isinstance(security.get("auth"), dict) else {}
-    if auth.get("selectedType") == "oauth-personal":
-        return
-    settings["security"] = {**security, "auth": {**auth, "selectedType": "oauth-personal"}}
-    path.write_text(json.dumps(settings, indent=2) + "\n")
+        manifest = json.loads(_fetch(f"{MANIFEST_BASE}/{name}.json", 30.0))
+        url, want, latest = str(manifest["url"]), str(manifest["sha512"]).lower(), str(manifest.get("version") or "")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return False, f"Could not read Google's release manifest: {exc}"
+    if not url.startswith("https://") or not want:
+        return False, "Google's release manifest did not name a download."
+    if installed() and latest and _probe(fresh=True)["version"] == latest:
+        return True, f"Antigravity CLI {latest} is already the newest"
+    tool_dir().mkdir(parents=True, exist_ok=True)
+    staged = tool_dir() / "agy.new"
+    try:
+        # Held in memory rather than streamed to disk (about 130 MB packed,
+        # 350 MB unpacked): every write in app/ goes through Path.write_bytes,
+        # which is the one door the test suite fences.
+        blob = _fetch(url, timeout)
+        if hashlib.sha512(blob).hexdigest() != want:
+            return False, "The download did not match Google's checksum, so it was thrown away."
+        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+            member = tar.extractfile(_TAR_MEMBER)
+            if member is None:
+                return False, "The download did not contain the CLI."
+            del blob
+            staged.write_bytes(member.read())
+        staged.chmod(0o755)
+        # Atomic, so a run already executing the old binary keeps its inode.
+        os.replace(staged, binary())
+    except (OSError, tarfile.TarError, KeyError) as exc:
+        return False, f"Installing the Antigravity CLI failed: {exc}"
+    finally:
+        staged.unlink(missing_ok=True)
+    forget_probe()
+    return True, f"Antigravity CLI {latest or version()} installed"
 
 
 def signed_in() -> bool:
-    """Is there a Google login the CLI can refresh on its own?"""
-    try:
-        creds = json.loads(credentials_path().read_text())
-    except (OSError, ValueError):
-        return False
-    return isinstance(creds, dict) and bool(creds.get("refresh_token"))
+    """Does the CLI say it holds a Google login?"""
+    return _probe()["signed_in"]
 
 
 def ready() -> bool:
-    return installed() and signed_in()
+    reading = _probe()
+    return reading["installed"] and reading["signed_in"]
 
 
-def status() -> dict:
+def status(fresh: bool = False) -> dict:
     """What the Settings card and the agent picker show. Never a token."""
-    is_installed = installed()
-    is_signed_in = signed_in() if is_installed else False
-    if not is_installed:
+    reading = _probe(fresh)
+    if not reading["installed"]:
         state = "missing"
-    elif not is_signed_in:
+    elif not reading["signed_in"]:
         state = "signed_out"
     else:
         state = "ok"
-    return {
-        "state": state,
-        "installed": is_installed,
-        "signed_in": is_signed_in,
-        "version": version() if is_installed else "",
-    }
+    return {"state": state, **reading}
 
 
 def unavailable_reason() -> str:
-    """Why a Gemini run cannot start right now, in words for a person; "" if it can."""
-    state = status()["state"]
+    """Why a Gemini run cannot start right now, in words for a person; "" if it can.
+
+    Always a fresh look: this is asked once per run, right before the spawn,
+    and a cached "signed in" would start a run the CLI is about to refuse.
+    """
+    state = status(fresh=True)["state"]
     if state == "missing":
-        return "The Gemini CLI is not installed - install it under Settings > Gemini account."
+        return "Google's Antigravity CLI is not installed - install it under Settings > Gemini account."
     if state == "signed_out":
         return "Gemini is not signed in - sign in under Settings > Gemini account."
     return ""
@@ -219,48 +282,54 @@ def spawn_env(base: dict[str, str]) -> dict[str, str]:
     """The environment of a Gemini run.
 
     Every way the CLI could bill something other than the signed-in Google
-    account is taken out: an API key or a Vertex project inherited from the
-    service's environment outranks the login inside the CLI, and would turn a
+    account is taken out: an API key, application-default credentials or a
+    custom endpoint inherited from the service's environment would turn a
     subscription run into a metered one without a word.
     """
     env = dict(base)
     for name in (
-        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
-        "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GOOGLE_CLOUD_ACCESS_TOKEN",
-        "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GEMINI_BASE_URL",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH",
+        "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID",
+        "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_ACCESS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS",
     ):
         env.pop(name, None)
-    env["GEMINI_CLI_HOME"] = str(home_dir())
-    env["GOOGLE_GENAI_USE_GCA"] = "true"
-    # A run has no browser. Without this a login that has gone bad tries to
-    # open one and waits; with it the CLI fails at once with AUTH_EXIT_CODE.
-    env["NO_BROWSER"] = "true"
     return env
 
 
 def build_cmd(model: str) -> Optional[list[str]]:
     """The argv for a headless run, or None when the CLI is not installed.
 
-    No prompt in it, for the reason `agent_runner.build_cmd` gives: the prompt
-    goes in on stdin, which is what makes the CLI headless in the first place.
-    `--yolo` is this CLI's skip-permissions, and `--skip-trust` stops it asking
-    whether the workspace folder is trusted - a question nobody is there for.
+    No prompt in it, for the reason `agent_runner.build_cmd` gives, and here
+    for a second one: `-p` takes the prompt as its value, and a single argv
+    entry tops out at 128 KiB on Linux, which the busiest projects' prompts
+    pass. `--input-format stream-json` reads it from stdin instead (see
+    `stdin_payload`) and is headless by itself. `--dangerously-skip-permissions`
+    is this CLI's auto-approve; without it a tool call that would need a yes is
+    "soft-denied" and the run carries on having done nothing.
     """
     prefix = launcher()
     if prefix is None:
         return None
     return prefix + [
-        "-m", cli_model(model),
+        "--model", cli_model(model),
+        "--input-format", "stream-json",
         "--output-format", "stream-json",
-        "--yolo",
-        "--skip-trust",
+        "--dangerously-skip-permissions",
     ]
 
 
-_QUOTA_WORDS = ("quota", "resource_exhausted", "resource exhausted", "rate limit", "429")
+def stdin_payload(prompt: str) -> str:
+    """The prompt as the one NDJSON line `--input-format stream-json` reads.
+
+    The CLI runs a turn per line and exits when stdin closes and the turn in
+    flight completes, so one line then EOF is one run.
+    """
+    return json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+
+
+_QUOTA_WORDS = ("quota", "resource_exhausted", "resource exhausted", "rate limit", "usage limit", "429")
 _AUTH_WORDS = (
-    "manual authorization is required", "failed to authenticate", "invalid_grant",
-    "please run the gemini cli in an interactive terminal to log in", "unauthenticated",
+    "authentication required", "authentication failed", "not signed in", "invalid_grant", "unauthenticated",
 )
 
 
@@ -269,30 +338,31 @@ def looks_out_of_quota(*texts: str) -> bool:
     return any(word in blob for word in _QUOTA_WORDS)
 
 
-def looks_like_auth_failure(returncode: Optional[int], *texts: str) -> bool:
-    if returncode == AUTH_EXIT_CODE:
-        return True
+def looks_like_auth_failure(*texts: str) -> bool:
     blob = " ".join(t for t in texts if t).lower()
     return any(word in blob for word in _AUTH_WORDS)
 
 
 class Translator:
-    """The Gemini CLI's stream-json events, re-told as Claude's.
+    """The Antigravity CLI's stream-json events, re-told as Claude's.
 
-    Shapes on the way in (read out of CLI 0.74.0's StreamJsonFormatter):
+    Shapes on the way in (https://antigravity.google/docs/cli/headless/, and
+    the error result read off CLI 1.5.31), one NDJSON object per line:
 
-        {"type":"init","session_id":..,"model":..}
-        {"type":"message","role":"user"|"assistant","content":..,"delta":true}
-        {"type":"tool_use","tool_name":..,"tool_id":..,"parameters":{..}}
-        {"type":"tool_result","tool_id":..,"status":"success"|"error","output":..,"error":{..}}
-        {"type":"error","severity":"warning"|"error","message":..}
-        {"type":"result","status":"success"|"error","error":{..},"stats":{..}}
+        {"event":"init","conversation_id":..,"init":{"cwd":..,"tools":[..],"model":..}}
+        {"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE"|"DONE",
+            "step_type":"user_input"|"agent_response"|"tool"|"checkpoint",
+            "text_delta":..,"tool_name":..,
+            "tool_info":{"name":..,"parameters":{..},"output":..,"error":{"type":..,"message":..}}}}
+        {"event":"result","result":{"conversation_id":..,"status":"SUCCESS"|"ERROR"|..,
+            "response":..,"error":..,"num_turns":..,
+            "usage":{"input_tokens","output_tokens","thinking_tokens","cache_read_tokens","total_tokens"}}}
 
-    Assistant text arrives in fragments; they are held and released as one
-    message when something else happens (a tool call, an error, the result),
-    so the console shows sentences rather than one line per token burst. The
-    last such message is the run's result text, which is what Claude's own
-    `result` event carries and the portal stores as the run's summary.
+    `text_delta` is incremental. A reply is held and released as one message
+    when its step is DONE or something else starts, so the console shows
+    sentences rather than one line per token burst. A tool step's parameters
+    and output are both on its DONE event, so the call and its result are told
+    together.
     """
 
     def __init__(self) -> None:
@@ -300,7 +370,9 @@ class Translator:
         self._last_text = ""
         self._session_id: Optional[str] = None
         self._turns = 0
-        self._errors: list[str] = []
+        # step_index of every tool call already told, so an ACTIVE and a DONE
+        # for one step make one call.
+        self._called: set = set()
 
     def _flush(self) -> list[dict]:
         text = "".join(self._text).strip()
@@ -311,75 +383,91 @@ class Translator:
         self._turns += 1
         return [{"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}]
 
-    def feed(self, event: dict) -> list[dict]:
-        etype = event.get("type")
-        if etype == "init":
-            self._session_id = event.get("session_id") or None
-            return [{
-                "type": "system", "subtype": "init",
-                "session_id": self._session_id, "model": event.get("model"), "tools": [],
-            }]
-        if etype == "message":
-            # The CLI echoes the prompt back as a user message; the portal
-            # wrote that prompt and does not need 100 KB of it in the log.
-            if event.get("role") == "assistant":
-                self._text.append(str(event.get("content") or ""))
-            return []
-        if etype == "tool_use":
-            out = self._flush()
+    def _tool(self, step: dict) -> list[dict]:
+        info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        index = step.get("step_index")
+        tool_id = f"step-{index}"
+        done = step.get("state") == "DONE"
+        out = self._flush()
+        # Told as soon as what it is doing is known - which may be while it is
+        # still running - and in any case once it has finished.
+        if index not in self._called and (params or done):
+            self._called.add(index)
             self._turns += 1
             out.append({"type": "assistant", "message": {"content": [{
-                "type": "tool_use",
-                "id": event.get("tool_id"),
-                "name": event.get("tool_name") or "tool",
-                "input": event.get("parameters") if isinstance(event.get("parameters"), dict) else {},
+                "type": "tool_use", "id": tool_id,
+                "name": info.get("name") or step.get("tool_name") or "tool",
+                "input": params,
             }]}})
-            return out
-        if etype == "tool_result":
-            failed = event.get("status") == "error"
-            error = event.get("error") if isinstance(event.get("error"), dict) else {}
-            content = event.get("output")
+        if done:
+            error = info.get("error") if isinstance(info.get("error"), dict) else {}
+            failed = bool(error)
+            content = info.get("output")
             if failed and not content:
                 content = error.get("message") or "tool failed"
-            return self._flush() + [{"type": "user", "message": {"content": [{
-                "type": "tool_result",
-                "tool_use_id": event.get("tool_id"),
-                "content": str(content or ""),
-                "is_error": failed,
-            }]}}]
-        if etype == "error":
-            message = str(event.get("message") or "").strip()
-            if not message:
-                return []
-            if event.get("severity") == "error":
-                self._errors.append(message)
-            return self._flush() + [
-                {"type": "assistant", "message": {"content": [
-                    {"type": "text", "text": f"[gemini {event.get('severity') or 'error'}] {message}"}
-                ]}}
-            ]
+            out.append({"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": tool_id,
+                "content": str(content or ""), "is_error": failed,
+            }]}})
+        return out
+
+    def feed(self, event: dict) -> list[dict]:
+        etype = event.get("event")
+        if etype == "init":
+            init = event.get("init") if isinstance(event.get("init"), dict) else {}
+            self._session_id = event.get("conversation_id") or None
+            tools = init.get("tools") if isinstance(init.get("tools"), list) else []
+            return [{
+                "type": "system", "subtype": "init",
+                "session_id": self._session_id, "model": init.get("model"), "tools": tools,
+            }]
+        if etype == "step_update":
+            step = event.get("step_update") if isinstance(event.get("step_update"), dict) else {}
+            kind = step.get("step_type")
+            if kind == "agent_response":
+                self._text.append(str(step.get("text_delta") or ""))
+                return self._flush() if step.get("state") == "DONE" else []
+            if kind == "tool":
+                return self._tool(step)
+            # user_input is the prompt coming back (the portal wrote it and
+            # does not need it in the log); a checkpoint is the CLI's own
+            # bookkeeping. Neither interrupts a reply in progress.
+            return []
         if etype == "result":
             out = self._flush()
-            failed = event.get("status") != "success"
-            error = event.get("error") if isinstance(event.get("error"), dict) else {}
-            stats = event.get("stats") if isinstance(event.get("stats"), dict) else {}
+            result = event.get("result") if isinstance(event.get("result"), dict) else {}
+            failed = result.get("status") != "SUCCESS"
+            usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
             if failed:
-                text = str(error.get("message") or "") or "; ".join(self._errors) or "Gemini run failed"
+                text = (
+                    str(result.get("error") or "") or str(result.get("response") or "")
+                    or f"Gemini run ended {result.get('status') or 'without a status'}"
+                )
             else:
-                text = self._last_text
-            cached = int(stats.get("cached") or 0)
+                text = str(result.get("response") or "").strip() or self._last_text
+            self._session_id = result.get("conversation_id") or self._session_id
+            cached = int(usage.get("cache_read_tokens") or 0)
+            fresh_in = int(usage.get("input_tokens") or 0)
+            spoken = int(usage.get("output_tokens") or 0)
+            thought = int(usage.get("thinking_tokens") or 0)
+            # Claude's input_tokens leaves the cached part out. Whether this
+            # CLI's does is not documented, but its own total says: if the
+            # parts only add up to it with the cache counted once, the cached
+            # tokens are inside input_tokens and are taken back out.
+            total = int(usage.get("total_tokens") or 0)
+            if cached and total and fresh_in + spoken + thought == total:
+                fresh_in = max(fresh_in - cached, 0)
             out.append({
                 "type": "result",
                 "subtype": "error_during_execution" if failed else "success",
                 "is_error": failed,
                 "result": text,
                 "session_id": self._session_id,
-                "num_turns": self._turns,
-                # Gemini's "input_tokens" counts the cached part too; Claude's
-                # does not, and the usage columns are Claude's.
+                "num_turns": int(result.get("num_turns") or 0) or self._turns,
                 "usage": {
-                    "input_tokens": max(int(stats.get("input_tokens") or 0) - cached, 0),
-                    "output_tokens": int(stats.get("output_tokens") or 0),
+                    "input_tokens": fresh_in,
+                    "output_tokens": spoken + thought,
                     "cache_creation_input_tokens": 0,
                     "cache_read_input_tokens": cached,
                 },

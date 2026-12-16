@@ -1,29 +1,26 @@
-"""Signing the portal's Gemini CLI in from the portal itself.
+"""Signing the portal's Antigravity CLI in from the portal itself.
 
-The Gemini CLI's Google sign-in wants a terminal: start `gemini`, follow the
-link it prints, paste the code it hands you back at its prompt. This module is
-that terminal. The Settings card starts the CLI on a pseudo-terminal, shows the
-link the CLI printed, and types the pasted code into the CLI's own prompt.
+`agy login --no-browser` wants a terminal: it prints a Google sign-in link and
+waits for the authorization code (or the whole callback URL) to be pasted at
+its prompt. This module is that terminal. The Settings card starts the CLI on a
+pseudo-terminal, shows the link the CLI printed, and types the pasted code into
+the CLI's own prompt.
 
 Unlike `claudelogin`, nothing here speaks OAuth. The CLI mints the link, the
-CLI exchanges the code, the CLI writes its own credentials file; the portal
-only carries text between it and a web page. That is deliberate: the tokens are
-issued to Google's own client for Google's own CLI, and the surest way to keep
-a subscription login looking exactly like one is for no other program to ever
-handle the exchange.
+CLI exchanges the code, the CLI stores its own credentials; the portal only
+carries text between it and a web page. That is deliberate, and it is also the
+line Google's terms draw: the unmodified CLI may be driven by another program,
+but the account's tokens may not be handled outside it.
 
-Read out of CLI 0.74.0, and worth knowing when this breaks:
+Read off CLI 1.5.31, and worth knowing when this breaks:
 
-- with `NO_BROWSER=true` and the login method pinned in settings
-  (`gemini.ensure_home`), an interactive start prints
-  "Please visit the following URL to authorize the application:", the link, and
-  the prompt "Enter the authorization code:";
-- the prompt gives up after 5 minutes;
-- a refused code prints "Failed to authenticate with authorization code: ..."
-  and the CLI tries ONCE more with a brand-new link - the old link's code will
-  never work, so the card must always show the newest link;
-- a good code lands as `oauth_creds.json` in the CLI's home, which is what
-  `gemini.signed_in` reads.
+- it prints "Open this URL in a browser to sign in with Google:", the link,
+  and "Paste the authorization code (or full callback URL) and press Enter:";
+- a refused code prints `Error: token exchange failed: oauth2: "invalid_grant"
+  "Bad Request"` and the CLI exits 1 - there is no second try, so a new attempt
+  is a new link;
+- a good code exits 0, after which `agy login --status` exits 0, which is what
+  `gemini.signed_in` asks.
 
 No secret renders: the card shows the link (public by nature), never the code
 after it is sent, never a token.
@@ -43,16 +40,16 @@ from app import gemini
 
 log = logging.getLogger("portal.geminilogin")
 
-# The CLI's own prompt timeout, less a margin: a card that offers a link the
-# CLI has already stopped listening for is a dead end with no error.
-PENDING_TTL_SEC = 5 * 60 - 20
+# How long a link stays on the card. The CLI itself waits as long as it is
+# left to; this only stops a forgotten attempt holding a process open.
+PENDING_TTL_SEC = 10 * 60
 # How long to wait for the CLI to print its link, and for it to answer a code.
 LINK_WAIT_SEC = 45.0
 ANSWER_WAIT_SEC = 40.0
 
 _URL = re.compile(r"https://accounts\.google\.com/\S+")
 _ANSI = re.compile(r"\x1b\[[0-9;?<>=]*[A-Za-z]|\x1b[()][A-Za-z0-9]|\x1b[=>]")
-_FAILED = re.compile(r"Failed to authenticate with authorization code:\s*(.*)")
+_FAILED = re.compile(r"^Error:\s*(.*)", re.MULTILINE)
 
 # The one sign-in in progress: {"proc", "fd", "url", "created_at", "seen"}.
 # Single slot, like claudelogin - a household portal signs one account in.
@@ -114,19 +111,17 @@ def _end(session: Optional[dict]) -> None:
 
 
 def _spawn() -> Optional[dict]:
-    """Start the CLI interactively on a pseudo-terminal."""
+    """Start the CLI's sign-in on a pseudo-terminal."""
     argv = gemini.launcher()
     if argv is None:
         return None
-    gemini.ensure_home()
     master, slave = os.openpty()
     env = gemini.spawn_env(os.environ.copy())
-    env["TERM"] = "xterm-256color"
     try:
         proc = subprocess.Popen(
-            argv + ["--skip-trust"],
+            argv + ["login", "--no-browser"],
             stdin=slave, stdout=slave, stderr=slave,
-            cwd=str(gemini.home_dir()), env=env,
+            env=env,
             # Its own session, so the terminal is its controlling one and the
             # whole group can be killed without touching the portal.
             start_new_session=True, close_fds=True,
@@ -146,17 +141,18 @@ def begin() -> dict:
     if session is None:
         _last_result = {"ok": False, "error": gemini.unavailable_reason()}
         return _last_result
-    text = _read_until(session, lambda t: "authorization code:" in t and _URL.search(t), LINK_WAIT_SEC)
+    gemini.forget_probe()
+    text = _read_until(session, lambda t: "authorization code" in t and _URL.search(t), LINK_WAIT_SEC)
     links = _URL.findall(text)
     if not links:
         _end(session)
         if gemini.signed_in():
-            # A login that is still good never prints a link - the CLI just
-            # starts. Nothing to do, and worth saying so.
+            # No link, and the CLI says it is signed in: nothing to do, and
+            # worth saying so.
             _last_result = {"ok": True, "already": True}
         else:
             tail = " ".join(text.split())[-300:]
-            _last_result = {"ok": False, "error": f"The Gemini CLI did not offer a sign-in link. It said: {tail or 'nothing'}"}
+            _last_result = {"ok": False, "error": f"The Antigravity CLI did not offer a sign-in link. It said: {tail or 'nothing'}"}
         return _last_result
     session["url"] = links[-1]
     _session = session
@@ -193,8 +189,8 @@ def finish(pasted: str) -> dict:
         _last_result = {"ok": False, "error": "That sign-in link has expired. Start again for a fresh one."}
         return _last_result
     if not code or any(ch.isspace() for ch in code):
-        # Not sent: the prompt reads one line, and a stray half of a paste
-        # would spend one of the CLI's two attempts.
+        # Not sent: the prompt reads one line, the CLI gives a link exactly one
+        # try, and a stray half of a paste would spend it.
         _last_result = {"ok": False, "error": "Paste the code Google showed you, on its own."}
         return _last_result
     session = _session
@@ -203,35 +199,32 @@ def finish(pasted: str) -> dict:
         os.write(session["fd"], code.encode() + b"\r")
     except OSError as exc:
         cancel()
-        _last_result = {"ok": False, "error": f"The Gemini CLI stopped before the code could be sent ({exc})."}
+        _last_result = {"ok": False, "error": f"The Antigravity CLI stopped before the code could be sent ({exc})."}
         return _last_result
 
-    def answered(text: str) -> bool:
-        return gemini.signed_in() or bool(_FAILED.search(text[before:]))
-
-    text = _read_until(session, answered, ANSWER_WAIT_SEC)
+    # The CLI answers by exiting: 0 with the login stored, 1 with an "Error:"
+    # line. Either way this attempt is over, so the session is ended below.
+    text = _read_until(session, lambda t: False, ANSWER_WAIT_SEC)
+    try:
+        # The terminal closes a moment before the exit status can be read.
+        session["proc"].wait(timeout=2)
+        exited = True
+    except subprocess.TimeoutExpired:
+        exited = False
+    cancel()
+    gemini.forget_probe()
     if gemini.signed_in():
-        cancel()
         _last_result = {"ok": True}
         return _last_result
     refusal = _FAILED.search(text[before:])
     words = refusal.group(1).strip() if refusal else ""
-    # The CLI tries once more with a new link; give it a moment to print it.
-    text = _read_until(
-        session, lambda t: len(_URL.findall(t[before:])) > 0 or session["proc"].poll() is not None, 8.0
-    )
-    fresh = _URL.findall(text[before:])
-    if fresh and session["proc"].poll() is None:
-        session["url"] = fresh[-1]
-        session["created_at"] = time.time()
-        hint = " A new link is below - the old one will not work again."
-    else:
-        cancel()
-        hint = " Start again for a fresh link."
+    hint = " Start again for a fresh link - the old one will not work again."
     if words:
         error = f"Google refused that code ({words})." + hint
+    elif not exited:
+        error = "The Antigravity CLI did not answer in time." + hint
     else:
-        error = "The Gemini CLI did not confirm the sign-in." + hint
+        error = "The Antigravity CLI did not confirm the sign-in." + hint
     _last_result = {"ok": False, "error": error}
     return _last_result
 
@@ -239,7 +232,5 @@ def finish(pasted: str) -> dict:
 def sign_out() -> None:
     """Forget the Google login. Runs on a Gemini model stop until it is redone."""
     cancel()
-    try:
-        gemini.credentials_path().unlink()
-    except FileNotFoundError:
-        pass
+    gemini._run_cli(["logout"])  # noqa: SLF001
+    gemini.forget_probe()

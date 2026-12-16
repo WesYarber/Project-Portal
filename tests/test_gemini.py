@@ -1,16 +1,19 @@
 """Gemini as a second agent (app/gemini.py, app/geminilogin.py).
 
 No test here reaches Google or the real CLI. The runner is driven by a stub
-"CLI" that prints the real CLI's stream-json dialect (shapes read out of
-gemini-cli 0.74.0), and the sign-in by a stub that talks on the terminal the
-way the real one does: a link, a prompt, and a credentials file on a good code.
-What only a signed-in account can prove - that Google accepts a real code and a
-real run completes - is not claimed by anything in this file.
+"agy" that prints the Antigravity CLI's stream-json dialect (shapes from its
+headless docs and from CLI 1.5.31's own error result), and the sign-in by a
+stub that talks on the terminal the way the real one does: a link, a prompt,
+exit 0 on a good code and an "Error:" line and exit 1 on a bad one. What only a
+signed-in account can prove - that Google accepts a real code and a real run
+completes - is not claimed by anything in this file.
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import json
-import stat
+import tarfile
 import textwrap
 
 import pytest
@@ -18,40 +21,69 @@ from starlette.testclient import TestClient
 
 from app import agent_runner, cliauth, db, gemini, geminilogin, headroom, main, manualgate
 
+# What every stub answers before its own body: the two questions the portal
+# asks of the CLI to know its state, and the sign-out. "Signed in" is a marker
+# file beside the stub, standing in for wherever the real CLI keeps its token.
+PRELUDE = r"""#!/bin/sh
+here="$(dirname "$0")"
+if [ "$1" = "--version" ]; then echo 9.9.9; exit 0; fi
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then [ -f "$here/signed-in" ]; exit $?; fi
+if [ "$1" = "logout" ]; then rm -f "$here/signed-in"; exit 0; fi
+"""
+
 
 @pytest.fixture
-def fake_cli(monkeypatch):
-    """Install a stub at the portal's own CLI path, run by /bin/sh for bun."""
-    monkeypatch.setattr(gemini, "_bun", lambda: "/bin/sh")
+def fake_cli():
+    """Install a stub at the portal's own CLI path."""
 
     def install(body: str) -> None:
-        script = gemini._script()  # noqa: SLF001
+        script = gemini.binary()
         script.parent.mkdir(parents=True, exist_ok=True)
-        script.write_text(textwrap.dedent(body))
-        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        script.write_text(PRELUDE + textwrap.dedent(body))
+        script.chmod(0o755)
+        gemini.forget_probe()
 
     return install
 
 
 def sign_in() -> None:
-    path = gemini.credentials_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"access_token": "a", "refresh_token": "r"}))
+    (gemini.tool_dir() / "signed-in").write_text("")
+    gemini.forget_probe()
+
+
+def _step(index: int, kind: str, state: str = "DONE", **more) -> dict:
+    return {"event": "step_update", "step_update": {
+        "conversation_id": "conv-1", "step_index": index, "state": state, "step_type": kind, **more}}
 
 
 STREAM = [
-    {"type": "init", "session_id": "g-sess-1", "model": "gemini-3-pro-preview"},
-    {"type": "message", "role": "user", "content": "THE WHOLE PROMPT"},
-    {"type": "message", "role": "assistant", "content": "Looking at ", "delta": True},
-    {"type": "message", "role": "assistant", "content": "the files.", "delta": True},
-    {"type": "tool_use", "tool_name": "run_shell_command", "tool_id": "t1", "parameters": {"command": "ls"}},
-    {"type": "tool_result", "tool_id": "t1", "status": "success", "output": "a\nb"},
-    {"type": "tool_use", "tool_name": "read_file", "tool_id": "t2", "parameters": {"file_path": "nope"}},
-    {"type": "tool_result", "tool_id": "t2", "status": "error", "error": {"type": "X", "message": "no such file"}},
-    {"type": "message", "role": "assistant", "content": "All done.", "delta": True},
-    {"type": "result", "status": "success",
-     "stats": {"total_tokens": 1500, "input_tokens": 1200, "output_tokens": 300, "cached": 200}},
+    {"event": "init", "conversation_id": "conv-1",
+     "init": {"cwd": "/ws", "tools": ["run_command", "read_file"], "permission_mode": "always-proceed",
+              "model": "gemini-4-neon-high"}},
+    _step(0, "user_input"),
+    _step(1, "agent_response", "ACTIVE", text_delta="Looking at "),
+    _step(1, "agent_response", "DONE", text_delta="the files.\n"),
+    _step(2, "tool", tool_name="run_command", duration_seconds=0.07,
+          tool_info={"name": "run_command", "parameters": {"CommandLine": "ls"}, "output": "a\nb"}),
+    _step(3, "tool", tool_name="read_file",
+          tool_info={"name": "read_file", "parameters": {"Path": "nope"},
+                     "error": {"type": "X", "message": "no such file"}}),
+    _step(4, "checkpoint", duration_seconds=0.5),
+    _step(5, "agent_response", "ACTIVE", text_delta="All "),
+    _step(5, "agent_response", "DONE", text_delta="done."),
+    {"event": "result", "result": {
+        "conversation_id": "conv-1", "status": "SUCCESS", "response": "All done.",
+        "duration_seconds": 9.1, "num_turns": 3,
+        "usage": {"input_tokens": 1000, "output_tokens": 250, "thinking_tokens": 50,
+                  "cache_read_tokens": 200, "total_tokens": 1500}}},
 ]
+
+
+def _failed(error: str, status: str = "ERROR") -> dict:
+    return {"event": "result", "result": {
+        "conversation_id": "", "status": status, "response": "", "error": error, "num_turns": 0,
+        "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
+                  "cache_read_tokens": 0, "total_tokens": 0}}}
 
 
 def emit(events: list[dict]) -> str:
@@ -67,78 +99,153 @@ def translate(events: list[dict]) -> list[dict]:
 # ------------------------------------------------------------------ the names
 
 def test_only_the_portals_own_aliases_are_gemini():
-    assert gemini.is_gemini("gemini-pro") and gemini.is_gemini("gemini-flash")
-    for other in ("opus", "fable", "", None, "gemini-2.5-pro", "pro"):
+    assert gemini.is_gemini("gemini-neon") and gemini.is_gemini("gemini-hydrogen")
+    for other in ("opus", "fable", "", None, "gemini-4-neon-high", "neon", "gemini-pro"):
         assert not gemini.is_gemini(other)
-    assert gemini.cli_model("gemini-pro") == "pro"
-    assert gemini.cli_model("gemini-auto") == "auto"
+    assert gemini.cli_model("gemini-neon") == "gemini-4-neon-high"
+    assert gemini.cli_model("gemini-carbon") == "gemini-4-carbon-high"
+    assert gemini.cli_model("gemini-hydrogen") == "gemini-4-hydrogen-high"
+    # Every alias the picker offers has a slug, and nothing else is offered.
+    assert all(gemini.cli_model(value) != value for value in gemini.MODEL_VALUES)
+    assert gemini.label("gemini-neon") == "Gemini 4 Neon"
 
 
 # -------------------------------------------------------------- the translator
 
 def test_the_stream_is_retold_in_claudes_shapes():
     out = translate(STREAM)
-    assert out[0] == {"type": "system", "subtype": "init", "session_id": "g-sess-1",
-                      "model": "gemini-3-pro-preview", "tools": []}
-    # Fragments are joined into one message, released by the tool call.
+    assert out[0] == {"type": "system", "subtype": "init", "session_id": "conv-1",
+                      "model": "gemini-4-neon-high", "tools": ["run_command", "read_file"]}
+    # Fragments are joined into one message, released when the step is DONE.
     assert out[1]["message"]["content"] == [{"type": "text", "text": "Looking at the files."}]
     assert out[2]["message"]["content"][0] == {
-        "type": "tool_use", "id": "t1", "name": "run_shell_command", "input": {"command": "ls"}}
+        "type": "tool_use", "id": "step-2", "name": "run_command", "input": {"CommandLine": "ls"}}
     assert out[3]["type"] == "user"
     assert out[3]["message"]["content"][0] == {
-        "type": "tool_result", "tool_use_id": "t1", "content": "a\nb", "is_error": False}
+        "type": "tool_result", "tool_use_id": "step-2", "content": "a\nb", "is_error": False}
     failed = out[5]["message"]["content"][0]
     assert failed["is_error"] is True and failed["content"] == "no such file"
     assert out[-2]["message"]["content"][0]["text"] == "All done."
-    assert [e["type"] for e in out].count("result") == 1
+    assert [e["type"] for e in out] == [
+        "system", "assistant", "assistant", "user", "assistant", "user", "assistant", "result"]
 
 
-def test_the_prompt_echo_is_not_passed_on():
-    assert "THE WHOLE PROMPT" not in json.dumps(translate(STREAM))
+def test_the_prompt_echo_and_checkpoints_are_not_passed_on():
+    out = translate([_step(0, "user_input", text_delta="THE WHOLE PROMPT"), _step(1, "checkpoint")])
+    assert out == []
 
 
-def test_the_result_carries_the_last_thing_said_and_claude_shaped_usage():
+def test_the_result_carries_the_response_and_claude_shaped_usage():
     result = translate(STREAM)[-1]
     assert result["is_error"] is False and result["subtype"] == "success"
     assert result["result"] == "All done."
-    assert result["session_id"] == "g-sess-1"
-    # 1200 in, of which 200 came from cache: Claude's columns keep them apart.
+    assert result["session_id"] == "conv-1"
+    # 1000 + 250 + 50 + 200 = the total, so the cached tokens were NOT inside
+    # input_tokens; thinking is output the account was charged for.
     assert result["usage"] == {"input_tokens": 1000, "output_tokens": 300,
                                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 200}
     assert result["total_cost_usd"] is None
-    # two messages and two tool calls
-    assert result["num_turns"] == 4
+    assert result["num_turns"] == 3
+
+
+def test_cached_tokens_counted_inside_the_input_are_taken_back_out():
+    usage = {"input_tokens": 1200, "output_tokens": 250, "thinking_tokens": 50,
+             "cache_read_tokens": 200, "total_tokens": 1500}
+    result = translate([{"event": "result", "result": {"status": "SUCCESS", "response": "ok", "usage": usage}}])[-1]
+    assert result["usage"]["input_tokens"] == 1000
+    assert result["usage"]["cache_read_input_tokens"] == 200
+
+
+def test_a_result_without_a_turn_count_or_response_falls_back_to_what_was_seen():
+    out = translate([
+        _step(1, "agent_response", text_delta="Only this."),
+        _step(2, "tool", tool_info={"name": "t", "parameters": {"a": 1}, "output": "x"}),
+        {"event": "result", "result": {"status": "SUCCESS", "response": "", "usage": {}}},
+    ])
+    assert out[-1]["result"] == "Only this."
+    assert out[-1]["num_turns"] == 2  # one message, one tool call
 
 
 def test_a_failed_result_carries_the_clis_error_not_the_last_message():
     out = translate([
-        {"type": "message", "role": "assistant", "content": "Working on it"},
-        {"type": "result", "status": "error", "error": {"type": "Q", "message": "Quota exceeded"}, "stats": {}},
+        _step(1, "agent_response", "ACTIVE", text_delta="Working on it"),
+        _failed("Quota exceeded"),
     ])
+    # The half-said reply is still shown, then the failure.
+    assert out[0]["message"]["content"][0]["text"] == "Working on it"
     assert out[-1]["is_error"] is True
     assert out[-1]["subtype"] == "error_during_execution"
     assert out[-1]["result"] == "Quota exceeded"
 
 
-def test_an_error_event_is_shown_and_backs_a_wordless_failure():
+def test_any_status_but_success_is_a_failure_and_a_wordless_one_names_its_status():
+    out = translate([{"event": "result", "result": {"status": "CANCELED", "response": "", "usage": {}}}])
+    assert out[-1]["is_error"] is True and "CANCELED" in out[-1]["result"]
+
+
+def test_a_tool_is_told_once_when_the_cli_announces_it_before_it_finishes():
     out = translate([
-        {"type": "error", "severity": "warning", "message": "slow down"},
-        {"type": "error", "severity": "error", "message": "RESOURCE_EXHAUSTED"},
-        {"type": "result", "status": "error", "stats": {}},
+        _step(2, "tool", "ACTIVE", tool_name="run_command"),  # nothing to show yet
+        _step(2, "tool", "ACTIVE", tool_name="run_command",
+              tool_info={"name": "run_command", "parameters": {"CommandLine": "sleep 9"}}),
+        _step(2, "tool", "DONE", tool_name="run_command",
+              tool_info={"name": "run_command", "parameters": {"CommandLine": "sleep 9"}, "output": ""}),
     ])
-    assert out[0]["message"]["content"][0]["text"] == "[gemini warning] slow down"
-    # Only the error-severity line explains the failure; the warning does not.
-    assert out[-1]["result"] == "RESOURCE_EXHAUSTED"
+    assert [e["type"] for e in out] == ["assistant", "user"]
+    assert out[0]["message"]["content"][0]["input"] == {"CommandLine": "sleep 9"}
+    # Succeeding in silence is not a failure.
+    assert out[1]["message"]["content"][0] == {
+        "type": "tool_result", "tool_use_id": "step-2", "content": "", "is_error": False}
 
 
-def test_a_tool_that_succeeds_in_silence_is_not_given_failure_words():
-    out = translate([{"type": "tool_result", "tool_id": "t", "status": "success", "output": ""}])
-    assert out[0]["message"]["content"][0] == {
-        "type": "tool_result", "tool_use_id": "t", "content": "", "is_error": False}
+def test_a_tool_step_releases_the_reply_before_it():
+    out = translate([
+        _step(1, "agent_response", "ACTIVE", text_delta="Let me look."),
+        _step(2, "tool", tool_info={"name": "ls", "parameters": {}, "output": "x"}),
+    ])
+    assert [e["type"] for e in out] == ["assistant", "assistant", "user"]
+    assert out[0]["message"]["content"][0]["text"] == "Let me look."
+    assert out[1]["message"]["content"][0]["name"] == "ls"
+
+
+def test_a_reply_is_released_the_moment_its_step_is_done():
+    t = gemini.Translator()
+    assert t.feed(_step(1, "agent_response", "ACTIVE", text_delta="Half")) == []
+    out = t.feed(_step(1, "agent_response", "DONE", text_delta=" said."))
+    assert [e["message"]["content"][0]["text"] for e in out] == ["Half said."]
+
+
+def test_a_running_tool_is_shown_as_soon_as_its_parameters_are_known():
+    t = gemini.Translator()
+    assert t.feed(_step(2, "tool", "ACTIVE", tool_name="run_command")) == []
+    out = t.feed(_step(2, "tool", "ACTIVE", tool_name="run_command",
+                       tool_info={"name": "run_command", "parameters": {"CommandLine": "sleep 9"}}))
+    assert [e["message"]["content"][0]["type"] for e in out] == ["tool_use"]
+
+
+def test_the_result_text_is_the_clis_response_and_a_failure_leads_with_its_error():
+    said = _step(1, "agent_response", text_delta="A first thought.")
+    ok = translate([said, {"event": "result", "result": {
+        "status": "SUCCESS", "response": "The whole answer.", "usage": {}}}])[-1]
+    assert ok["result"] == "The whole answer."
+    bad = translate([said, {"event": "result", "result": {
+        "status": "ERROR", "response": "partial words", "error": "model overloaded", "usage": {}}}])[-1]
+    assert bad["result"] == "model overloaded"
+
+
+@pytest.mark.parametrize("words", [
+    "Error: authentication required. Run 'agy' to log in, then retry.",
+    "authentication failed or timed out",
+    "Error: not signed in; run 'agy login' to sign in",
+    'token exchange failed: oauth2: "invalid_grant"',
+])
+def test_each_way_the_cli_says_it_has_no_login_is_recognized(words):
+    assert gemini.looks_like_auth_failure("", words)
+    assert not gemini.looks_like_auth_failure("the build failed", "exit status 2")
 
 
 def test_unknown_events_are_dropped():
-    assert translate([{"type": "telemetry", "x": 1}, {"nothing": True}]) == []
+    assert translate([{"event": "telemetry", "x": 1}, {"nothing": True}, {"type": "init"}]) == []
 
 
 # -------------------------------------------------------- install and status
@@ -146,73 +253,157 @@ def test_unknown_events_are_dropped():
 def test_status_walks_missing_then_signed_out_then_ok(fake_cli):
     assert gemini.status()["state"] == "missing"
     assert "not installed" in gemini.unavailable_reason()
-    assert gemini.build_cmd("gemini-pro") is None
+    assert gemini.build_cmd("gemini-neon") is None
     fake_cli("exit 0\n")
-    assert gemini.status()["state"] == "signed_out"
+    assert gemini.status() == {"state": "signed_out", "installed": True, "signed_in": False, "version": "9.9.9"}
     assert "not signed in" in gemini.unavailable_reason()
     sign_in()
     assert gemini.status()["state"] == "ok" and gemini.ready()
     assert gemini.unavailable_reason() == ""
 
 
-def test_a_credentials_file_without_a_refresh_token_is_not_a_login(fake_cli):
+def test_the_state_is_remembered_briefly_but_a_run_always_looks_again(fake_cli, monkeypatch):
     fake_cli("exit 0\n")
-    path = gemini.credentials_path()
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"access_token": "short-lived"}))
-    assert not gemini.signed_in()
-    path.write_text("not json")
-    assert not gemini.signed_in()
+    sign_in()
+    assert gemini.ready()
+    # Signed out behind the portal's back (somebody ran `agy logout` by hand).
+    (gemini.tool_dir() / "signed-in").unlink()
+    assert gemini.ready()  # the picker's answer is reused...
+    assert "not signed in" in gemini.unavailable_reason()  # ...the spawn's is not
+    assert not gemini.ready()  # and the fresh look replaced the remembered one
+    # Past the TTL the remembered answer is dropped on its own.
+    sign_in()
+    assert gemini.ready()
+    (gemini.tool_dir() / "signed-in").unlink()
+    clock = gemini.time.monotonic()
+    monkeypatch.setattr(gemini.time, "monotonic", lambda: clock + gemini.PROBE_TTL_SEC - 1)
+    assert gemini.ready()
+    monkeypatch.setattr(gemini.time, "monotonic", lambda: clock + gemini.PROBE_TTL_SEC + 1)
+    assert not gemini.ready()
 
 
-def test_a_gemini_on_path_is_not_the_portals(monkeypatch, tmp_path):
-    """Somebody's own interactive install has its own login; a run must not ride it."""
+def test_a_cli_that_cannot_be_run_is_not_installed(fake_cli):
+    fake_cli("exit 0\n")
+    gemini.binary().chmod(0o644)
+    gemini.forget_probe()
+    assert not gemini.installed() and gemini.status()["state"] == "missing"
+
+
+def test_an_agy_on_path_is_not_the_portals(monkeypatch, tmp_path):
+    """Somebody's own install is not what the portal drives; only its own copy counts."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    (bindir / "gemini").write_text("#!/bin/sh\n")
-    (bindir / "gemini").chmod(0o755)
+    (bindir / "agy").write_text("#!/bin/sh\n")
+    (bindir / "agy").chmod(0o755)
     monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
     assert not gemini.installed()
 
 
 def test_the_argv_is_headless_and_carries_no_prompt(fake_cli):
     fake_cli("exit 0\n")
-    cmd = gemini.build_cmd("gemini-flash")
-    assert cmd[:2] == ["/bin/sh", str(gemini._script())]  # noqa: SLF001
-    assert cmd[2:] == ["-m", "flash", "--output-format", "stream-json", "--yolo", "--skip-trust"]
+    cmd = gemini.build_cmd("gemini-hydrogen")
+    assert cmd == [str(gemini.binary()), "--model", "gemini-4-hydrogen-high",
+                   "--input-format", "stream-json", "--output-format", "stream-json",
+                   "--dangerously-skip-permissions"]
+
+
+def test_the_prompt_goes_in_as_one_json_line():
+    payload = gemini.stdin_payload('line one\nline "two"')
+    assert payload.endswith("\n") and payload.count("\n") == 1
+    assert json.loads(payload) == {"event": "user", "message": {"content": 'line one\nline "two"'}}
 
 
 def test_the_environment_cannot_bill_anything_but_the_login():
-    env = gemini.spawn_env({
-        "PATH": "/bin", "GEMINI_API_KEY": "k", "GOOGLE_API_KEY": "k",
-        "GOOGLE_GENAI_USE_VERTEXAI": "true", "GOOGLE_CLOUD_PROJECT": "p",
-        "GOOGLE_APPLICATION_CREDENTIALS": "/x.json", "GOOGLE_GEMINI_BASE_URL": "http://x",
-    })
-    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
-                 "GOOGLE_CLOUD_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GEMINI_BASE_URL"):
-        assert name not in env
-    assert env["GEMINI_CLI_HOME"] == str(gemini.home_dir())
-    assert env["GOOGLE_GENAI_USE_GCA"] == "true"
-    assert env["NO_BROWSER"] == "true"
-    assert env["PATH"] == "/bin"
+    billed = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH",
+              "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT",
+              "GOOGLE_APPLICATION_CREDENTIALS")
+    env = gemini.spawn_env({"PATH": "/bin", "HOME": "/home/x", **{name: "k" for name in billed}})
+    # HOME is left alone: the agent's git, ssh and bun all read it too.
+    assert env == {"PATH": "/bin", "HOME": "/home/x"}
 
 
-def test_ensure_home_pins_the_login_method_and_keeps_everything_else():
-    path = gemini._settings_path()  # noqa: SLF001
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"ui": {"theme": "x"}, "security": {"auth": {"other": 1}, "keep": True}}))
-    gemini.ensure_home()
-    settings = json.loads(path.read_text())
-    assert settings["security"]["auth"] == {"other": 1, "selectedType": "oauth-personal"}
-    assert settings["security"]["keep"] is True and settings["ui"] == {"theme": "x"}
+# ----------------------------------------------------------------- the install
+
+def _release(monkeypatch, payload: bytes = b"#!/bin/sh\necho 2.0.0\n", sha: str | None = None,
+             version: str = "2.0.0", member: str = "antigravity"):
+    """Stand in for Google's release server: a manifest and the tarball it names."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        info = tarfile.TarInfo(member)
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    blob = buf.getvalue()
+    manifest = {"version": version, "url": "https://example.invalid/cli.tar.gz",
+                "sha512": sha or hashlib.sha512(blob).hexdigest()}
+    asked: list[str] = []
+
+    def fetch(url, timeout):
+        asked.append(url)
+        return blob if url == manifest["url"] else json.dumps(manifest).encode()
+
+    monkeypatch.setattr(gemini, "_fetch", fetch)
+    monkeypatch.setattr(gemini, "_platform", lambda: "linux_amd64")
+    return asked
 
 
-def test_ensure_home_survives_a_corrupt_settings_file():
-    path = gemini._settings_path()  # noqa: SLF001
-    path.parent.mkdir(parents=True)
-    path.write_text("{ not json")
-    gemini.ensure_home()
-    assert json.loads(path.read_text())["security"]["auth"]["selectedType"] == "oauth-personal"
+def test_install_downloads_checks_and_unpacks_the_binary(monkeypatch):
+    asked = _release(monkeypatch)
+    ok, detail = gemini.install()
+    assert ok and "2.0.0" in detail
+    assert asked == [f"{gemini.MANIFEST_BASE}/linux_amd64.json", "https://example.invalid/cli.tar.gz"]
+    assert gemini.installed() and gemini.version() == "2.0.0"
+    # Nothing of the download is left beside it.
+    assert sorted(p.name for p in gemini.tool_dir().iterdir()) == ["agy"]
+
+
+def test_install_throws_away_a_download_that_fails_the_checksum(monkeypatch, fake_cli):
+    fake_cli("exit 0\n")
+    before = gemini.binary().read_text()
+    _release(monkeypatch, sha="0" * 128)
+    ok, detail = gemini.install()
+    assert not ok and "checksum" in detail
+    # The copy already installed is untouched, and no debris.
+    assert gemini.binary().read_text() == before
+    assert sorted(p.name for p in gemini.tool_dir().iterdir()) == ["agy"]
+
+
+def test_install_skips_the_download_when_already_the_newest(monkeypatch, fake_cli):
+    fake_cli("exit 0\n")  # answers --version with 9.9.9
+    asked = _release(monkeypatch, version="9.9.9")
+    ok, detail = gemini.install()
+    assert ok and "already" in detail
+    assert asked == [f"{gemini.MANIFEST_BASE}/linux_amd64.json"]
+    asked = _release(monkeypatch, version="10.0.0")
+    assert gemini.install()[0] and len(asked) == 2
+    assert gemini.version() == "2.0.0"  # the new binary's own answer
+
+
+def test_install_reports_a_manifest_it_cannot_use(monkeypatch):
+    _release(monkeypatch)
+    monkeypatch.setattr(gemini, "_fetch", lambda url, timeout: b"<html>busy</html>")
+    assert "manifest" in gemini.install()[1]
+    monkeypatch.setattr(gemini, "_fetch", lambda url, timeout: json.dumps(
+        {"version": "1", "url": "http://plain.example/cli.tar.gz", "sha512": "ab"}).encode())
+    ok, detail = gemini.install()
+    assert not ok and "did not name a download" in detail
+    assert not gemini.installed()
+
+
+def test_install_reports_a_tarball_without_the_cli_and_a_machine_with_no_build(monkeypatch):
+    _release(monkeypatch, member="something-else")
+    ok, detail = gemini.install()
+    assert not ok and "failed" in detail and not gemini.installed()
+    monkeypatch.setattr(gemini, "_platform", lambda: None)
+    assert "publishes no Antigravity CLI" in gemini.install()[1]
+
+
+def test_the_platform_name_is_the_release_servers(monkeypatch):
+    for system, machine, want in (("Linux", "x86_64", "linux_amd64"), ("Linux", "aarch64", "linux_arm64"),
+                                  ("Darwin", "arm64", "darwin_arm64"), ("Windows", "AMD64", None),
+                                  ("Linux", "riscv64", None)):
+        monkeypatch.setattr(gemini.platform, "system", lambda s=system: s)
+        monkeypatch.setattr(gemini.platform, "machine", lambda m=machine: m)
+        assert gemini._platform() == want  # noqa: SLF001
 
 
 # ------------------------------------------------------------ which model runs
@@ -224,13 +415,13 @@ def _project(model):
 
 
 def test_a_project_can_be_put_on_gemini():
-    assert agent_runner.resolve_model(_project("gemini-pro")) == "gemini-pro"
+    assert agent_runner.resolve_model(_project("gemini-neon")) == "gemini-neon"
 
 
 def test_the_global_default_cannot_be_gemini():
     """One-off tasks, reflects and follow-ups all run on the global model and
     lean on Claude-only features; a Gemini value there is ignored."""
-    db.set_setting("worker_model", "gemini-pro")
+    db.set_setting("worker_model", "gemini-neon")
     assert not gemini.is_gemini(agent_runner.resolve_model(None))
     assert not gemini.is_gemini(agent_runner.resolve_model(_project(None)))
 
@@ -240,14 +431,14 @@ def test_a_spend_down_does_not_route_a_gemini_project_onto_claude(monkeypatch):
 
     monkeypatch.setattr(pacing, "spending_down", lambda now=None: True)
     assert agent_runner.resolve_model(_project("haiku")) != "haiku"  # the control: Claude is routed
-    assert agent_runner.resolve_model(_project("gemini-flash")) == "gemini-flash"
+    assert agent_runner.resolve_model(_project("gemini-hydrogen")) == "gemini-hydrogen"
 
 
 def test_a_full_claude_window_does_not_refuse_a_gemini_run():
     snap = {"ok": True, "windows": [{"key": "five_hour", "label": "session", "percent": 100.0,
                                      "resets_at": "2026-12-16T05:00:00+00:00"}]}
     assert manualgate.refusal("opus", snap) is not None
-    assert manualgate.refusal("gemini-pro", snap) is None
+    assert manualgate.refusal("gemini-neon", snap) is None
 
 
 # -------------------------------------------------------------------- one run
@@ -257,7 +448,6 @@ async def test_a_run_goes_through_the_cli_and_comes_back_claude_shaped(tmp_path,
     fake_cli(
         'cat > "$PWD/prompt.seen"\n'
         'echo "$@" > "$PWD/argv.seen"\n'
-        'echo "$GEMINI_CLI_HOME" > "$PWD/home.seen"\n'
         'mkdir -p .portal && echo \'{"summary": ["built it"]}\' > .portal/report.json\n'
         + emit(STREAM)
     )
@@ -265,21 +455,20 @@ async def test_a_run_goes_through_the_cli_and_comes_back_claude_shaped(tmp_path,
     seen: list[dict] = []
     ws = tmp_path / "ws"
     result = await agent_runner.run_claude(
-        "the prompt, on stdin", ws, "gemini-pro", timeout_min=1,
+        "the prompt,\non stdin", ws, "gemini-neon", timeout_min=1,
         on_event=lambda event, lines: seen.append(event),
         # Claude-only arguments a worker passes to every run; all dropped.
         json_schema='{"type":"object"}', settings_json='{"hooks":{}}', mcp_config='{}',
         resume_session="abc", max_turns=7,
     )
     assert result.ok
-    assert (ws / "prompt.seen").read_text() == "the prompt, on stdin"
-    argv = (ws / "argv.seen").read_text()
-    assert "-m pro --output-format stream-json --yolo --skip-trust" in argv
-    for claude_only in ("json-schema", "settings", "mcp-config", "resume", "max-turns", "hooks"):
-        assert claude_only not in argv
-    assert (ws / "home.seen").read_text().strip() == str(gemini.home_dir())
+    # One NDJSON line carrying the whole prompt, then EOF.
+    assert (ws / "prompt.seen").read_text() == gemini.stdin_payload("the prompt,\non stdin")
+    argv = (ws / "argv.seen").read_text().strip()
+    assert argv == ("--model gemini-4-neon-high --input-format stream-json "
+                    "--output-format stream-json --dangerously-skip-permissions")
     assert result.report == {"summary": ["built it"]} and result.report_source == "file"
-    assert result.session_id == "g-sess-1"
+    assert result.session_id == "conv-1"
     assert result.result_text == "All done."
     assert result.usage["cache_read_input_tokens"] == 200
     assert result.cost_usd is None
@@ -289,7 +478,7 @@ async def test_a_run_goes_through_the_cli_and_comes_back_claude_shaped(tmp_path,
 
 @pytest.mark.asyncio
 async def test_a_run_is_refused_before_spawning_when_the_cli_is_missing(tmp_path):
-    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-pro", timeout_min=1)
+    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-neon", timeout_min=1)
     assert not result.ok
     assert "not installed" in result.result_text and "Settings" in result.result_text
 
@@ -298,16 +487,20 @@ async def test_a_run_is_refused_before_spawning_when_the_cli_is_missing(tmp_path
 async def test_a_run_is_refused_before_spawning_when_signed_out(tmp_path, fake_cli):
     fake_cli('touch "$PWD/ran"\n')
     ws = tmp_path / "ws"
-    result = await agent_runner.run_claude("p", ws, "gemini-pro", timeout_min=1)
+    result = await agent_runner.run_claude("p", ws, "gemini-neon", timeout_min=1)
     assert not result.ok and "not signed in" in result.result_text
     assert not (ws / "ran").exists()
 
 
 @pytest.mark.asyncio
 async def test_a_dead_login_mid_flight_is_named_and_leaves_the_claude_login_alone(tmp_path, fake_cli):
-    fake_cli('cat > /dev/null\necho "Manual authorization is required" >&2\nexit 41\n')
+    # What CLI 1.5.31 really does when its login is gone: words on stderr, an
+    # ERROR result on stdout, exit 1.
+    fake_cli("cat > /dev/null\n"
+             "echo \"Error: authentication required. Run 'agy' to log in, then retry.\" >&2\n"
+             + emit([_failed("authentication failed or timed out")]) + "exit 1\n")
     sign_in()
-    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-pro", timeout_min=1)
+    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-neon", timeout_min=1)
     assert not result.ok
     assert result.result_text.startswith("Gemini is no longer signed in")
     # Not a Claude login failure and not a Claude usage limit: neither hold is armed.
@@ -316,25 +509,23 @@ async def test_a_dead_login_mid_flight_is_named_and_leaves_the_claude_login_alon
 
 
 @pytest.mark.asyncio
-async def test_the_clis_auth_exit_code_is_enough_on_its_own(tmp_path, fake_cli):
-    fake_cli('cat > /dev/null\necho "something went wrong" >&2\nexit 41\n')
+async def test_a_dead_login_is_recognized_from_stderr_alone(tmp_path, fake_cli):
+    fake_cli("cat > /dev/null\necho \"Error: not signed in; run 'agy login' to sign in\" >&2\nexit 1\n")
     sign_in()
-    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-pro", timeout_min=1)
+    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-neon", timeout_min=1)
     assert result.result_text.startswith("Gemini is no longer signed in")
 
 
 @pytest.mark.asyncio
 async def test_a_spent_quota_is_named_and_is_not_a_claude_limit(tmp_path, fake_cli):
     fake_cli("cat > /dev/null\n" + emit([
-        {"type": "init", "session_id": "s", "model": "m"},
-        {"type": "result", "status": "error",
-         "error": {"type": "TerminalQuotaError", "message": "You have exhausted your daily quota; rate limit reached"},
-         "stats": {}},
+        STREAM[0], _failed("You have reached your usage limit for Gemini models; resets in 3h"),
     ]) + "exit 1\n")
     sign_in()
-    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-pro", timeout_min=1)
+    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-neon", timeout_min=1)
     assert not result.ok
     assert result.result_text.startswith("Gemini's quota for this Google account is used up")
+    assert "resets in 3h" in result.result_text
     assert result.is_rate_limited is False
 
 
@@ -342,8 +533,16 @@ async def test_a_spent_quota_is_named_and_is_not_a_claude_limit(tmp_path, fake_c
 async def test_any_other_failure_keeps_the_clis_own_words(tmp_path, fake_cli):
     fake_cli('cat > /dev/null\necho "segfault in the flux capacitor" >&2\nexit 1\n')
     sign_in()
-    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-pro", timeout_min=1)
+    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-neon", timeout_min=1)
     assert result.result_text == "segfault in the flux capacitor"
+
+
+@pytest.mark.asyncio
+async def test_a_model_the_cli_refuses_fails_the_run_with_its_words(tmp_path, fake_cli):
+    fake_cli("cat > /dev/null\n" + emit([_failed('unknown model "gemini-4-neon-high"')]) + "exit 1\n")
+    sign_in()
+    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-neon", timeout_min=1)
+    assert not result.ok and result.result_text == 'unknown model "gemini-4-neon-high"'
 
 
 @pytest.mark.asyncio
@@ -352,7 +551,7 @@ async def test_a_gemini_success_does_not_clear_an_expired_claude_login(tmp_path,
     assert cliauth.expired()
     fake_cli("cat > /dev/null\n" + emit(STREAM))
     sign_in()
-    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-pro", timeout_min=1)
+    result = await agent_runner.run_claude("p", tmp_path / "ws", "gemini-neon", timeout_min=1)
     assert result.ok
     assert cliauth.expired()
 
@@ -364,36 +563,31 @@ async def test_a_gemini_run_is_not_measured_against_the_claude_window(tmp_path, 
     monkeypatch.setattr(headroom, "stamp_end", lambda run_id: calls.append("end"))
     fake_cli("cat > /dev/null\n" + emit(STREAM))
     sign_in()
-    await agent_runner.run_claude("p", tmp_path / "ws", "gemini-pro", timeout_min=1)
+    await agent_runner.run_claude("p", tmp_path / "ws", "gemini-neon", timeout_min=1)
     assert calls == []
 
 
 # ------------------------------------------------------------------ signing in
 
-# Talks on the terminal the way CLI 0.74.0 does: link, prompt, and on a refused
-# code its own failure line and ONE more link before it gives up.
-LOGIN_STUB = r'''
-ask() {
-  printf 'Please visit the following URL to authorize the application:\n\n'
-  printf 'https://accounts.google.com/o/oauth2/v2/auth?state=%s&client_id=x\n\n' "$1"
-  printf '\033[1mEnter the authorization code: \033[0m'
-  read code
-}
-ask first
-if [ "$code" != "good" ]; then
-  printf 'Failed to authenticate with authorization code: invalid_grant\n'
-  printf '\nFailed to authenticate with user code. Retrying...\n'
-  ask second
-fi
+# Talks on the terminal the way `agy login --no-browser` 1.5.31 does: link,
+# prompt, then exit 0 with the login stored or an "Error:" line and exit 1.
+# There is no second try on one link.
+LOGIN_STUB = r"""
+[ "$1" = "login" ] && [ "$2" = "--no-browser" ] || { echo "unexpected: $*"; exit 9; }
+n=$(cat "$here/attempts" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$here/attempts"
+printf 'Open this URL in a browser to sign in with Google:\n\n'
+printf '  https://accounts.google.com/o/oauth2/auth?state=try%s&client_id=x\n\n' "$n"
+printf 'Paste the authorization code (or full callback URL) and press Enter:\n'
+read code
 if [ "$code" = "good" ]; then
-  mkdir -p "$GEMINI_CLI_HOME/.gemini"
-  echo '{"refresh_token": "r"}' > "$GEMINI_CLI_HOME/.gemini/oauth_creds.json"
-  sleep 30
-else
-  printf 'Failed to authenticate with authorization code: invalid_grant\n'
-  exit 1
+  touch "$here/signed-in"
+  exit 0
 fi
-'''
+printf 'W1216 01:09:20.1 1 token_storage.go:699] keyring Error: not provided by any .service files\n'
+printf 'E1216 01:09:20.305992       1 unified_oauth.go:278] unifiedOAuth: token exchange failed\n'
+printf 'Error: token exchange failed: oauth2: "invalid_grant" "Bad Request"\n'
+exit 1
+"""
 
 
 @pytest.fixture
@@ -407,51 +601,70 @@ def login_cli(fake_cli, monkeypatch):
 
 def test_begin_shows_the_link_the_cli_printed(login_cli):
     result = geminilogin.begin()
-    assert result == {"ok": True, "url": "https://accounts.google.com/o/oauth2/v2/auth?state=first&client_id=x"}
+    assert result == {"ok": True, "url": "https://accounts.google.com/o/oauth2/auth?state=try1&client_id=x"}
     assert geminilogin.pending()["url"] == result["url"]
-    # The login method was pinned before the CLI started.
-    assert "oauth-personal" in gemini._settings_path().read_text()  # noqa: SLF001
 
 
 def test_a_good_code_signs_in_and_ends_the_cli(login_cli):
     geminilogin.begin()
     proc = geminilogin._session["proc"]  # noqa: SLF001
+    assert not gemini.signed_in()  # and that answer is now remembered...
     assert geminilogin.finish("  good  ") == {"ok": True}
-    assert gemini.signed_in()
+    assert gemini.signed_in()  # ...but the sign-in dropped it
     assert geminilogin.pending() is None
     assert proc.poll() is not None  # not left running behind the card
 
 
-def test_a_refused_code_reports_googles_words_and_moves_to_the_new_link(login_cli):
+def test_a_refused_code_reports_googles_words_and_ends_the_attempt(login_cli):
     geminilogin.begin()
+    proc = geminilogin._session["proc"]  # noqa: SLF001
     result = geminilogin.finish("bad")
     assert result["ok"] is False
-    assert "invalid_grant" in result["error"] and "new link" in result["error"]
-    assert geminilogin.pending()["url"].endswith("state=second&client_id=x")
+    # Google's words, not the CLI's log line above them and not the echoed code.
+    assert result["error"].startswith(
+        'Google refused that code (token exchange failed: oauth2: "invalid_grant" "Bad Request").')
+    assert "Start again" in result["error"]
     assert geminilogin.last_result() == result
-    # ... and the second link still works.
+    assert geminilogin.pending() is None and proc.poll() is not None
+    # A new attempt is a new link, and it works.
+    assert geminilogin.begin()["url"].endswith("state=try2&client_id=x")
     assert geminilogin.finish("good") == {"ok": True}
 
 
-def test_a_second_refusal_ends_the_attempt(login_cli):
+def test_a_cli_that_exits_without_a_word_is_not_a_sign_in(fake_cli, monkeypatch):
+    monkeypatch.setattr(geminilogin, "LINK_WAIT_SEC", 10.0)
+    monkeypatch.setattr(geminilogin, "ANSWER_WAIT_SEC", 10.0)
+    fake_cli("printf 'https://accounts.google.com/o/oauth2/auth?state=x\\n'\n"
+             "printf 'Paste the authorization code\\n'\nread code\nexit 0\n")
     geminilogin.begin()
-    geminilogin.finish("bad")
-    result = geminilogin.finish("worse")
-    assert "invalid_grant" in result["error"] and "Start again" in result["error"]
-    assert geminilogin.pending() is None
+    result = geminilogin.finish("anything")
+    assert result["ok"] is False and "did not confirm" in result["error"]
+
+
+def test_a_cli_that_never_answers_the_code_is_given_up_on(fake_cli, monkeypatch):
+    monkeypatch.setattr(geminilogin, "LINK_WAIT_SEC", 10.0)
+    monkeypatch.setattr(geminilogin, "ANSWER_WAIT_SEC", 0.5)
+    fake_cli("printf 'https://accounts.google.com/o/oauth2/auth?state=x\\n'\n"
+             "printf 'Paste the authorization code\\n'\nread code\nsleep 30\n")
+    geminilogin.begin()
+    proc = geminilogin._session["proc"]  # noqa: SLF001
+    result = geminilogin.finish("anything")
+    assert result["ok"] is False and "did not answer in time" in result["error"]
+    assert proc.poll() is not None and geminilogin.pending() is None
 
 
 def test_a_code_with_a_space_in_it_is_not_sent(login_cli):
     geminilogin.begin()
     result = geminilogin.finish("half a paste")
     assert result["ok"] is False and "on its own" in result["error"]
-    # Neither of the CLI's two attempts was spent: the first link is still live.
-    assert geminilogin.pending()["url"].endswith("state=first&client_id=x")
+    # The link's one try was not spent: it is still live.
+    assert geminilogin.pending()["url"].endswith("state=try1&client_id=x")
     assert geminilogin.finish("")["ok"] is False
-    assert geminilogin.pending()["url"].endswith("state=first&client_id=x")
+    assert geminilogin.pending()["url"].endswith("state=try1&client_id=x")
+    assert geminilogin.finish("good") == {"ok": True}
 
 
-def test_a_link_past_the_clis_own_timeout_is_gone(login_cli):
+def test_a_link_left_too_long_is_gone(login_cli):
     geminilogin.begin()
     proc = geminilogin._session["proc"]  # noqa: SLF001
     created = geminilogin._session["created_at"] = 1000.0  # noqa: SLF001
@@ -480,9 +693,9 @@ def test_begin_replaces_a_sign_in_already_in_progress(login_cli):
 def test_begin_takes_the_newest_link_when_the_cli_printed_more_than_one(fake_cli, monkeypatch):
     monkeypatch.setattr(geminilogin, "LINK_WAIT_SEC", 10.0)
     fake_cli(
-        "printf 'https://accounts.google.com/o/oauth2/v2/auth?state=stale\\n'\n"
-        "printf 'https://accounts.google.com/o/oauth2/v2/auth?state=live\\n'\n"
-        "printf 'Enter the authorization code: '\nread code\n"
+        "printf 'https://accounts.google.com/o/oauth2/auth?state=stale\\n'\n"
+        "printf 'https://accounts.google.com/o/oauth2/auth?state=live\\n'\n"
+        "printf 'Paste the authorization code (or full callback URL) and press Enter:\\n'\nread code\n"
     )
     try:
         assert geminilogin.begin()["url"].endswith("state=live")
@@ -493,8 +706,8 @@ def test_begin_takes_the_newest_link_when_the_cli_printed_more_than_one(fake_cli
 def test_a_cli_that_quit_on_its_own_is_no_longer_pending(fake_cli, monkeypatch):
     monkeypatch.setattr(geminilogin, "LINK_WAIT_SEC", 10.0)
     fake_cli(
-        "printf 'https://accounts.google.com/o/oauth2/v2/auth?state=x\\n'\n"
-        "printf 'Enter the authorization code: '\nsleep 1\n"
+        "printf 'https://accounts.google.com/o/oauth2/auth?state=x\\n'\n"
+        "printf 'Paste the authorization code: '\nsleep 1\n"
     )
     assert geminilogin.begin()["ok"] is True
     geminilogin._session["proc"].wait(timeout=10)  # noqa: SLF001
@@ -510,22 +723,27 @@ def test_begin_without_the_cli_says_where_to_get_it():
 
 def test_a_cli_that_offers_no_link_is_reported_in_its_own_words(fake_cli, monkeypatch):
     monkeypatch.setattr(geminilogin, "LINK_WAIT_SEC", 5.0)
-    fake_cli("echo 'npm registry unreachable'\nexit 3\n")
+    fake_cli("echo 'release server unreachable'\nexit 3\n")
     result = geminilogin.begin()
-    assert result["ok"] is False and "npm registry unreachable" in result["error"]
+    assert result["ok"] is False and "release server unreachable" in result["error"]
 
 
 def test_a_login_that_is_still_good_needs_no_link(fake_cli, monkeypatch):
     monkeypatch.setattr(geminilogin, "LINK_WAIT_SEC", 5.0)
-    fake_cli("echo 'welcome back'\nexit 0\n")
-    sign_in()
+    fake_cli("echo 'already signed in'\nexit 0\n")
+    assert not gemini.signed_in()
+    # Signed in since the portal last asked (by hand, in a terminal): begin
+    # looks again rather than trusting what it remembered.
+    (gemini.tool_dir() / "signed-in").write_text("")
     assert geminilogin.begin() == {"ok": True, "already": True}
 
 
-def test_sign_out_forgets_the_login(fake_cli):
+def test_sign_out_asks_the_cli_to_forget_the_login(fake_cli):
     fake_cli("exit 0\n")
     sign_in()
+    assert gemini.signed_in()
     geminilogin.sign_out()
+    assert not (gemini.tool_dir() / "signed-in").exists()
     assert not gemini.signed_in()
     geminilogin.sign_out()  # twice is fine
 
@@ -540,7 +758,7 @@ def client():
 def test_the_settings_card_offers_the_install_first(client):
     page = client.get("/settings").text
     assert 'id="gemini-account"' in page
-    assert "Gemini CLI not installed" in page
+    assert "Antigravity CLI not installed" in page
     assert 'action="/settings/gemini/install"' in page
     assert 'action="/settings/gemini/login/start"' not in page
 
@@ -555,10 +773,13 @@ def test_the_settings_card_offers_sign_in_once_installed(client, fake_cli):
 def test_the_sign_in_round_trip_through_the_card(client, login_cli):
     client.post("/settings/gemini/login/start", follow_redirects=False)
     page = client.get("/settings").text
-    assert "state=first&amp;client_id=x" in page and "finish sign-in" in page
+    assert "state=try1&amp;client_id=x" in page and "finish sign-in" in page
     client.post("/settings/gemini/login/finish", data={"code": "bad"}, follow_redirects=False)
     page = client.get("/settings").text
-    assert "invalid_grant" in page and "state=second&amp;client_id=x" in page
+    # Refused: Google's words, and the card is back to offering a fresh start.
+    assert "invalid_grant" in page and "finish sign-in" not in page and "sign in with Google" in page
+    client.post("/settings/gemini/login/start", follow_redirects=False)
+    assert "state=try2&amp;client_id=x" in client.get("/settings").text
     client.post("/settings/gemini/login/finish", data={"code": "good"}, follow_redirects=False)
     page = client.get("/settings").text
     assert "Signed in." in page and "/settings/gemini/sign-out" in page
@@ -584,42 +805,42 @@ def test_the_project_picker_grays_gemini_out_until_it_is_ready(client, fake_cli)
     pid = db.create_project("Picker", "d")["id"]
     slug = db.get_project(pid)["slug"]
     page = client.get(f"/project/{slug}").text
-    assert 'value="gemini-pro"' in page and "Gemini Pro (set up in Settings)" in page
-    option = page.split('value="gemini-pro"')[1].split(">")[0]
+    assert 'value="gemini-neon"' in page and "Gemini 4 Neon (set up in Settings)" in page
+    option = page.split('value="gemini-neon"')[1].split(">")[0]
     assert "disabled" in option
     fake_cli("exit 0\n")
     sign_in()
     page = client.get(f"/project/{slug}").text
-    option = page.split('value="gemini-pro"')[1].split(">")[0]
+    option = page.split('value="gemini-neon"')[1].split(">")[0]
     assert "disabled" not in option and "set up in Settings" not in page
 
 
 def test_a_project_already_on_gemini_keeps_its_option_selectable(client):
     pid = db.create_project("Kept", "d")["id"]
-    db.update_project(pid, model="gemini-pro")
+    db.update_project(pid, model="gemini-neon")
     slug = db.get_project(pid)["slug"]
     page = client.get(f"/project/{slug}").text
-    option = page.split('value="gemini-pro"')[1].split(">")[0]
+    option = page.split('value="gemini-neon"')[1].split(">")[0]
     assert "selected" in option and "disabled" not in option
-    other = page.split('value="gemini-flash"')[1].split(">")[0]
+    other = page.split('value="gemini-hydrogen"')[1].split(">")[0]
     assert "disabled" in other
 
 
 def test_the_model_route_takes_a_gemini_alias_and_nothing_made_up(client):
     pid = db.create_project("Route", "d")["id"]
     slug = db.get_project(pid)["slug"]
-    assert client.post(f"/project/{slug}/model", data={"model": "gemini-flash"},
+    assert client.post(f"/project/{slug}/model", data={"model": "gemini-hydrogen"},
                        follow_redirects=False).status_code == 303
-    assert db.get_project(pid)["model"] == "gemini-flash"
+    assert db.get_project(pid)["model"] == "gemini-hydrogen"
     assert client.post(f"/project/{slug}/model", data={"model": "gemini-9001"},
                        follow_redirects=False).status_code == 400
-    assert db.get_project(pid)["model"] == "gemini-flash"
+    assert db.get_project(pid)["model"] == "gemini-hydrogen"
 
 
 # ------------------------------------------------------- through the worker
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model, hooked", [("gemini-pro", False), ("opus", True)])
+@pytest.mark.parametrize("model, hooked", [("gemini-neon", False), ("opus", True)])
 async def test_only_a_claude_run_opens_a_hook_scope(monkeypatch, model, hooked):
     """A hook scope the Gemini CLI never calls into would make the project page
     offer a pause that cannot engage, so none is opened for it."""

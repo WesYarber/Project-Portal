@@ -3803,7 +3803,7 @@ async def set_project_members(
 async def gemini_install() -> RedirectResponse:
     ok, detail = await asyncio.to_thread(gemini.install)
     if not ok:
-        log.warning("Gemini CLI install failed: %s", detail)
+        log.warning("Antigravity CLI install failed: %s", detail)
     notice = "installed" if ok else "install-failed"
     return RedirectResponse(url=f"/settings?gemini={notice}#gemini-account", status_code=303)
 

@@ -537,31 +537,34 @@
   </div>
   {% endif %}
 
-  <!-- A second agent a project can be put on: Google's Gemini CLI, paid for by
-       the Google account signed in here. Install and sign-in both happen on
-       this card. See app/gemini.py and app/geminilogin.py. -->
+  <!-- A second agent a project can be put on: Gemini, through Google's
+       Antigravity CLI (agy), paid for by the Google account signed in here.
+       Install and sign-in both happen on this card. See app/gemini.py and
+       app/geminilogin.py. -->
   <h2 id="gemini-account">Gemini account</h2>
   <div class="card">
     <div class="status-line" style="border:0;padding:0;margin:0;">
       {% if gemini.status.state == 'ok' %}
       <span><span class="dot ok"></span>signed in</span>
-      <span class="muted">Gemini CLI {{ gemini.status.version }} &middot; pick a Gemini model in a project's agent menu</span>
+      <span class="muted">Antigravity CLI {{ gemini.status.version }} &middot; pick Gemini 4 Neon, Carbon or Hydrogen in a project's agent menu</span>
       {% elif gemini.status.state == 'signed_out' %}
       <span><span class="dot warn"></span>not signed in</span>
-      <span class="muted">Gemini CLI {{ gemini.status.version }} is installed</span>
+      <span class="muted">Antigravity CLI {{ gemini.status.version }} is installed</span>
       {% else %}
-      <span><span class="dot warn"></span>Gemini CLI not installed</span>
+      <span><span class="dot warn"></span>Antigravity CLI not installed</span>
       {% endif %}
       {% call info() %}A project can run on Google's Gemini instead of Claude: set
       it per project, in that project's agent menu. Runs go through Google's own
-      Gemini CLI and are paid for by the Google account signed in here, so a
-      Google AI Pro or Ultra subscription is what sets the daily allowance
-      (1,500 model requests a day on Pro, 2,000 on Ultra, as of CLI 0.74). No
-      API key is used, so nothing is billed per token. Gemini runs do not count
-      against the Claude usage windows.{% endcall %}
+      Antigravity CLI (<code>agy</code>) and are paid for by the Google account
+      signed in here. Gemini 4 Neon and Carbon need a paid Google AI Pro or
+      Ultra subscription; Hydrogen works on any account. The allowance is
+      Google's: a five-hour limit inside a weekly one. No API key is used, so
+      nothing is billed per token, and Gemini runs do not count against the
+      Claude usage windows. (Google's older Gemini CLI stopped serving personal
+      subscriptions in June 2026, which is why this is not that.){% endcall %}
     </div>
     {% if gemini.notice == 'install-failed' %}
-    <p class="hint"><span class="dot err"></span>The install did not finish. It needs bun and a connection to the npm registry; the portal log has the installer's words.</p>
+    <p class="hint"><span class="dot err"></span>The install did not finish. It downloads the CLI from Google's release server and checks it; the portal log says which step failed.</p>
     {% endif %}
     {% if gemini.result and not gemini.result.ok %}
     <p class="hint"><span class="dot err"></span>{{ gemini.result.error }}</p>
@@ -570,12 +573,12 @@
     {% endif %}
     {% if gemini.status.state == 'missing' %}
     <form method="post" action="/settings/gemini/install" class="button-row">
-      <button type="submit">install the Gemini CLI</button>
+      <button type="submit">install the Antigravity CLI</button>
     </form>
     {% elif gemini.pending %}
     <p class="hint">Open the sign-in link (any device works), choose the Google
-      account that has your subscription, then paste the code Google shows you.
-      The link is good for about five minutes.</p>
+      account that has your subscription, then paste the code the last page
+      shows you. Each link takes one try.</p>
     <div class="button-row">
       <a class="btn" href="{{ gemini.pending.url }}" target="_blank" rel="noopener">open the Google sign-in page</a>
     </div>

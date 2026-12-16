@@ -1286,12 +1286,12 @@ def _hit_a_usage_limit(
 def _gemini_failure_text(returncode: Optional[int], result_text: str, stderr: str) -> str:
     """Why a Gemini run failed, leading with the two causes a person can act on."""
     detail = (result_text or "").strip() or " ".join((stderr or "").split())[-400:]
-    if gemini.looks_like_auth_failure(returncode, result_text, stderr):
+    if gemini.looks_like_auth_failure(result_text, stderr):
         words = "Gemini is no longer signed in - sign in again under Settings > Gemini account."
         return f"{words} ({detail})" if detail else words
     if gemini.looks_out_of_quota(result_text, stderr):
         return f"Gemini's quota for this Google account is used up for now. ({detail})"
-    return detail or f"The Gemini CLI exited with code {returncode} and said nothing."
+    return detail or f"The Antigravity CLI exited with code {returncode} and said nothing."
 
 
 # stream-json emits one JSON object per line, and a line carrying a big tool
@@ -1488,7 +1488,7 @@ async def run_claude(
         why_not = gemini.unavailable_reason()
         gemini_cmd = gemini.build_cmd(model)
         if why_not or gemini_cmd is None:
-            return RunResult(ok=False, result_text=why_not or "The Gemini CLI is not installed.")
+            return RunResult(ok=False, result_text=why_not or "Google's Antigravity CLI is not installed.")
         # The Claude-only arguments (schema, hook settings, MCP config, resume,
         # max turns) have no counterpart here and are dropped - see
         # docs/gemini.md for what a Gemini run goes without.
@@ -1575,7 +1575,10 @@ async def run_claude(
     # a pipe buffer (64 KiB on Linux; the busiest projects render past 120 KB),
     # so writing it to completion before reading stdout would deadlock the
     # first time the CLI emitted an event while we were still filling stdin.
-    feeder = asyncio.create_task(_feed_prompt(proc, prompt))
+    # A Gemini run reads its prompt as one NDJSON line rather than as raw text.
+    feeder = asyncio.create_task(
+        _feed_prompt(proc, gemini.stdin_payload(prompt) if on_gemini else prompt)
+    )
     try:
         return await _supervise(
             proc, cwd, run_id, on_event, timeout_min, len(prompt), leased,
@@ -1648,7 +1651,7 @@ async def _supervise(
     leased: bool = False,
     translator: Optional["gemini.Translator"] = None,
 ) -> RunResult:
-    """`translator` is set for a run on the Gemini CLI: its events are re-told
+    """`translator` is set for a Gemini run (the Antigravity CLI): its events are re-told
     in Claude's shapes at the pipe, so everything below reads one dialect."""
     parsed: dict = {}
     raw_parts: list[str] = []

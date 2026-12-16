@@ -2,34 +2,64 @@
 
 A project can run on Google's Gemini instead of Claude. It is a per-project
 choice (the **agent** menu on the project page), never the portal-wide default,
-and it goes through Google's own Gemini CLI in headless mode, the same way a
-Claude run goes through `claude -p`.
+and it goes through Google's own **Antigravity CLI** (`agy`) in headless mode,
+the same way a Claude run goes through `claude -p`.
+
+## Why the Antigravity CLI and not the Gemini CLI
+
+The first version of this drove `@google/gemini-cli`. On 2026-06-18 Google
+stopped serving personal accounts (free, Google AI Pro, Google AI Ultra)
+through that client; a signed-in run fails with "This client is no longer
+supported for Gemini Code Assist for individuals ... migrate to the Antigravity
+suite of products". The Gemini CLI still works with a metered API key or an
+enterprise license, neither of which this portal uses. The Antigravity CLI is
+where a subscription works, and the only place it reaches the Gemini 4 models.
+
+Google's FAQ (https://antigravity.google/docs/faq/) allows this use in so many
+words - "running the unmodified Antigravity CLI in headless mode (`agy -p`) -
+including calling it as a tool or subagent from another harness - is
+permitted" - and forbids using the account's OAuth tokens outside the CLI,
+which the portal never touches.
 
 ## Setting it up
 
 Everything is on **Settings > Gemini account**:
 
-1. **install the Gemini CLI** - the portal installs its own copy with bun into
-   `data/tools/gemini` (`bun add @google/gemini-cli`). The CLI is a Node
-   program and bun runs it; nothing is installed system-wide.
-2. **sign in with Google** - the card shows the CLI's sign-in link. Open it on
-   any device, choose the Google account that has the subscription, and paste
-   the code Google shows back into the card. The link is good for five minutes.
-3. Pick **Gemini Pro**, **Gemini Flash** or **Gemini (auto)** on a project.
+1. **install the Antigravity CLI** - the portal downloads its own copy to
+   `data/tools/antigravity/agy` from Google's release server (the manifest
+   names a tarball and its SHA-512; a download that does not match is thrown
+   away). Nothing is installed system-wide and no shell profile is edited.
+   The binary updates itself in the background as it runs; **update the CLI**
+   on the card fetches the newest one now.
+2. **sign in with Google** - the card shows the link `agy login --no-browser`
+   prints. Open it on any device, choose the Google account that has the
+   subscription, and paste the code the last page shows back into the card.
+   A link takes one try; a refused code means starting again for a new link.
+3. Pick **Gemini 4 Neon**, **Gemini 4 Carbon** or **Gemini 4 Hydrogen** on a
+   project. Each runs at the "high" reasoning level (`gemini-4-neon-high` and
+   so on - the map is `_CLI_SLUGS` in `app/gemini.py`).
 
-The CLI's home is `data/tools/gemini/home`, so the login, its settings and its
-session files are portal state under `data/` and the machine's own `~/.gemini`
-is never touched. A `gemini` that happens to be on PATH is ignored on purpose:
-it has its own login, and a run must not be billed to it by accident.
+The CLI keeps its login and settings where it chooses to, for the user the
+portal runs as: `~/.gemini/antigravity-cli`, with the token in the system
+keyring where one exists and in a file there where none does. It has no
+setting that moves this, and moving `$HOME` for the run would move git's and
+ssh's home for every command the agent runs. So an `agy` used by hand by the
+same user on the same machine shares the login - but an `agy` on PATH is never
+what the portal *runs*; only its own copy is.
+
+Whether it is signed in is asked of the CLI (`agy login --status`), remembered
+for 30 seconds for the pages, and asked fresh before every run.
 
 ## What pays for it
 
 The signed-in Google account, and nothing else. The run's environment has every
-other billing route removed (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, the Vertex AI
-variables), so a key in the service's environment cannot turn a subscription
-run into a metered one. Per the CLI's own documentation as of 0.74: 1,000 model
-requests a day on a free Google account, 1,500 on Google AI Pro, 2,000 on
-Ultra. One agent run makes many model requests - one per turn.
+other billing route removed (`GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`,
+`AGY_ADC_AUTH`, the Google Cloud variables), so a key in the service's
+environment cannot turn a subscription run into a metered one. Per Google's
+plan table: Hydrogen is on every plan; Neon and Carbon need a paid Google AI
+Pro or Ultra subscription. The allowance is a five-hour limit inside a weekly
+one, per model group; Google publishes no numbers. `agy usage` prints what is
+left.
 
 Gemini runs draw on none of the Claude usage windows: the manual-run gate never
 refuses one for a full Claude window, a spend-down never reroutes one, and a
@@ -43,11 +73,12 @@ list:
 | Claude run | Gemini run |
 | --- | --- |
 | The report is a schema-validated `StructuredOutput` call | The agent writes `.portal/report.json`, which the contract already allows |
-| PreToolUse guardrail (`app/hookguard.py`) denies writes into the portal's data and other projects | No guardrail. The CLI's file tools stay inside the workspace on their own, but its shell is unrestricted |
+| PreToolUse guardrail (`app/hookguard.py`) denies writes into the portal's data and other projects | No guardrail yet. The run is started with `--dangerously-skip-permissions`, so nothing is asked and nothing is refused. The CLI has `PreToolUse` hooks of its own (`.agents/hooks.json`), which is where the port goes |
 | Pause, and a note delivered mid-run (`app/midrun.py`) | Neither; the page does not offer them. A note waits for the next run |
 | A question asked and answered mid-run (`app/portalmcp.py`) | Questions go in the report |
 | A spent usage window pauses the run and resumes the session | A spent quota fails the run, with the reason on it |
 | `--max-turns` | Only the wall-clock timeout |
+| Session resume (`--resume`) | Not wired. The CLI has `--conversation <id>`, and the id is stored as the run's session |
 | A dollar figure per run | None; the CLI reports tokens, not a price |
 
 Scheduled runs for a Gemini project are still held by the scheduler's own
