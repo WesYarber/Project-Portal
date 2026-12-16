@@ -68,6 +68,35 @@ Gemini runs draw on none of the Claude usage windows: the manual-run gate never
 refuses one for a full Claude window, a spend-down never reroutes one, and a
 Gemini failure neither arms nor clears the Claude backoff or login hold.
 
+## The write guardrail
+
+A Gemini run gets the same write guardrail as a Claude run (`app/hookguard.py`):
+a write into the portal's source or data or another project's workspace, and a
+shell command naming `portal.db`, the Claude credentials or another workspace,
+is refused and recorded on the run page. The meta-project is exempt, as it is
+on Claude.
+
+agy takes no hooks on its command line, so the hook lives in a plugin the
+portal writes into the CLI's global config, `~/.gemini/config/plugins/project-portal-guard/`
+(rewritten before each guarded run if it is missing or stale). Its PreToolUse
+hook is `app/hookrelay.py --agy`, and each run tells it where to post through
+`PORTAL_GUARD_URL` in its environment. The plugin is global, so it also runs in
+anybody's own `agy` session on this machine; there the variable is not set and
+the relay lets the call through without posting anything. To switch it off,
+`agy plugin disable project-portal-guard`, or turn the guardrail off in Settings.
+
+The payload is translated onto the Claude rules (`hookguard.from_agy`). A
+headless run on agy 1.5.31 has four tools: `run_command` (judged as Bash),
+`write_file` and `edit_file` (writes) and `read_file` (a read). A tool the table
+does not know is still judged by its path argument, and as a write when its
+name says it writes. Verified live on 2026-12-16: a Gemini 4 Neon run was
+refused both a shell write and a file-tool write into another workspace, the
+model was told why, and its own write went through.
+
+Only the guardrail: the report nudge, the audit trail and the mid-run channel
+ride the Stop and PostToolUse hooks, whose shapes differ from Claude's, and stay
+Claude-only for now.
+
 ## What a Gemini run goes without
 
 These are Claude CLI features with no port yet. None is silent - this is the
@@ -76,7 +105,6 @@ list:
 | Claude run | Gemini run |
 | --- | --- |
 | The report is a schema-validated `StructuredOutput` call | The agent writes `.portal/report.json`, which the contract already allows |
-| PreToolUse guardrail (`app/hookguard.py`) denies writes into the portal's data and other projects | No guardrail yet. The run is started with `--dangerously-skip-permissions`, so nothing is asked and nothing is refused. The CLI has `PreToolUse` hooks of its own (`.agents/hooks.json`), which is where the port goes |
 | Pause, and a note delivered mid-run (`app/midrun.py`) | Neither; the page does not offer them. A note waits for the next run |
 | A question asked and answered mid-run (`app/portalmcp.py`) | Questions go in the report |
 | A spent usage window pauses the run and resumes the session | A spent quota fails the run, with the reason on it |

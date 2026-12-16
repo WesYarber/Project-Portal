@@ -905,6 +905,8 @@ async def test_only_a_claude_run_opens_a_hook_scope(monkeypatch, model, hooked):
     assert (seen["settings_json"] is not None) is hooked
     assert (seen["mcp_config"] is not None) is hooked
     assert seen["hears"] is hooked
+    # The one hook a Gemini run does carry: the write guardrail, by URL.
+    assert (seen["guard_url"] is not None) is not hooked
 
 
 # ------------------------------------------------------------------- the quota

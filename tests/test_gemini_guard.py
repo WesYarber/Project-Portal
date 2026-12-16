@@ -98,6 +98,20 @@ def test_begin_gemini_registers_a_guard_only_scope_and_returns_its_url(portal_la
     assert not hookguard.authorized(41, _token(url))
 
 
+def test_a_gemini_guard_survives_a_portal_restart_mid_run(portal_layout):
+    """The scope is written onto the run's row, so the process that adopts a
+    still-running Gemini run after a restart keeps denying for it."""
+    project = db.create_project("Game", stage="active", slug="my-game")
+    run_id = db.create_run(project["id"], "build", "gemini-neon")
+    url = hookguard.begin_gemini(run_id, [portal_layout["own"]])
+    try:
+        hookguard._SCOPES.clear()  # noqa: SLF001 - what a restart leaves behind
+        payload = _agy("write_file", {"Path": str(portal_layout["other"] / "x")}, portal_layout["own"])
+        assert hookguard.decide(run_id, _token(url), payload)[0] == "deny"
+    finally:
+        hookguard.end(run_id)
+
+
 def test_a_gemini_write_into_another_workspace_is_denied_and_recorded(portal_layout, client):
     project = db.create_project("Game", stage="active", slug="my-game")
     run_id = db.create_run(project["id"], "build", "gemini-neon")
