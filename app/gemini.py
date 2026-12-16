@@ -365,15 +365,98 @@ def unavailable_reason() -> str:
 
 # --- one run -----------------------------------------------------------------
 
-def spawn_env(base: dict[str, str]) -> dict[str, str]:
+# -- the write guardrail -------------------------------------------------------
+#
+# agy takes no hooks on its command line (its `--settings` carries no hooks
+# key), but it loads a plugin's `hooks.json` from its global config, and a
+# hook's process inherits the CLI's environment. So the guardrail is one
+# portal-owned plugin, written once, whose PreToolUse hook is the portal's
+# relay in `--agy` mode; each run says where to post by setting GUARD_ENV.
+# A session without the variable - Wes's own `agy` in a terminal - is let
+# through by the relay without a post. Measured on 1.5.31: a deny stops the
+# tool call and the model is told the reason.
+
+GUARD_ENV = "PORTAL_GUARD_URL"
+GUARD_PLUGIN = "project-portal-guard"
+
+
+def config_root() -> Path:
+    """agy's global customization root. Fixed by the CLI, like its login."""
+    return Path.home() / ".gemini" / "config"
+
+
+def guard_plugin_files() -> dict[str, str]:
+    """The plugin's two files, as they should read for this checkout."""
+    import sys
+
+    relay = Path(config.APP_ROOT).resolve() / "app" / "hookrelay.py"
+    hooks = {
+        "portal-guard": {
+            "PreToolUse": [{
+                # Every tool: a tool the relay's table does not know is still
+                # judged by its arguments rather than skipped by the matcher.
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": f"'{sys.executable}' '{relay}' --agy",
+                    # Inside it the relay gives up on a silent portal first
+                    # (hookrelay.POST_RETRY_SEC), so it decides, not the CLI.
+                    "timeout": 15,
+                }],
+            }],
+        },
+    }
+    manifest = {
+        "name": GUARD_PLUGIN,
+        "description": "Project Portal's write guardrail for the Gemini runs it spawns. "
+        "Does nothing in a session the portal did not start.",
+    }
+    return {
+        "plugin.json": json.dumps(manifest, indent=2) + "\n",
+        "hooks.json": json.dumps(hooks, indent=2) + "\n",
+    }
+
+
+def ensure_guard_plugin() -> bool:
+    """Write the guard plugin where agy looks for it, if it is missing or
+    stale (a checkout that moved, a new interpreter). True when it is in
+    place. Never raises: a run starts unguarded rather than not at all, the
+    same fail-open the Claude hooks keep."""
+    try:
+        folder = config_root() / "plugins" / GUARD_PLUGIN
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, text in guard_plugin_files().items():
+            target = folder / name
+            try:
+                if target.read_text() == text:
+                    continue
+            except OSError:
+                pass
+            tmp = target.with_name(f".{name}.tmp")
+            tmp.write_text(text)
+            os.replace(tmp, target)
+        return True
+    except Exception:  # noqa: BLE001 - fail open, loudly
+        log.exception("Could not install the Gemini guard plugin; this run is unguarded")
+        return False
+
+
+def spawn_env(base: dict[str, str], guard_url: Optional[str] = None) -> dict[str, str]:
     """The environment of a Gemini run.
 
     Every way the CLI could bill something other than the signed-in Google
     account is taken out: an API key, application-default credentials or a
     custom endpoint inherited from the service's environment would turn a
     subscription run into a metered one without a word.
+
+    `guard_url` is where this run's guardrail hook posts (see GUARD_ENV); an
+    inherited value is dropped when there is none, so a run never posts with
+    another run's token.
     """
     env = dict(base)
+    env.pop(GUARD_ENV, None)
+    if guard_url:
+        env[GUARD_ENV] = guard_url
     for name in (
         "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH",
         "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID",

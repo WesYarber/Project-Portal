@@ -128,9 +128,13 @@ def audit_enabled() -> bool:
     return (db.get_setting("hook_audit") or "1") != "0"
 
 
+def _relay_url(endpoint: str, run_id: int, token: str) -> str:
+    return f"http://127.0.0.1:{config.PORT}/hooks/{endpoint}?run={run_id}&token={token}"
+
+
 def _relay_command(endpoint: str, run_id: int, token: str) -> str:
     relay = Path(config.APP_ROOT) / "app" / "hookrelay.py"
-    url = f"http://127.0.0.1:{config.PORT}/hooks/{endpoint}?run={run_id}&token={token}"
+    url = _relay_url(endpoint, run_id, token)
     # Single-quoted so the shell never sees the & in the query string.
     return f"'{sys.executable}' '{relay}' '{url}'"
 
@@ -209,6 +213,76 @@ def begin(
         return None
     _persist(run_id, _SCOPES[run_id])
     return json.dumps({"hooks": hooks})
+
+
+def begin_gemini(run_id: int, allowed_workspaces: list[Path]) -> str:
+    """Register a Gemini run's write guardrail and return the pre-tool URL its
+    hook posts to. Caller must pair with `end(run_id)`.
+
+    Google's Antigravity CLI takes no hooks on its command line, so the hook
+    itself lives in a portal-owned plugin installed once into the CLI's global
+    config (`gemini.ensure_guard_plugin`). It is the same relay with `--agy`,
+    and it reads this URL from the run's environment (`gemini.GUARD_ENV`): a
+    session without the variable - Wes's own `agy` in a terminal - is let
+    through untouched. Only the guardrail: the CLI's Stop and PostToolUse
+    shapes are not Claude's, so the report nudge, the audit trail and the
+    mid-run channel stay Claude-only (docs/gemini.md)."""
+    resolved: list[Path] = []
+    for ws in allowed_workspaces:
+        try:
+            resolved.append(Path(ws).resolve())
+        except OSError:
+            continue
+    token = _secrets.token_urlsafe(16)
+    _SCOPES[run_id] = _Scope(token=token, allowed=resolved, workspace=resolved[0] if resolved else None)
+    _persist(run_id, _SCOPES[run_id])
+    return _relay_url("pre-tool", run_id, token)
+
+
+# Antigravity CLI tool names, as its PreToolUse hook names them (measured on
+# agy 1.5.31: a headless run has run_command, write_file, edit_file and
+# read_file), mapped onto the Claude tool whose rules apply. The rest are the
+# names the CLI's own tool list carries for its other surfaces, in case one
+# reaches a headless run later.
+_AGY_TOOLS = {
+    "run_command": "Bash",
+    "write_file": "Write",
+    "write_to_file": "Write",
+    "edit_file": "Edit",
+    "replace_file_content": "Edit",
+    "multi_replace_file_content": "Edit",
+    "sed_file": "Edit",
+    "notebook_edit": "NotebookEdit",
+    "read_file": "Read",
+    "view_file": "Read",
+}
+# Argument names that carry the file a tool acts on, in preference order.
+_AGY_PATH_KEYS = ("Path", "TargetFile", "AbsolutePath", "File", "FilePath", "NotebookPath")
+# An unknown tool whose name says it changes a file is judged as a write.
+_AGY_WRITE_WORDS = ("write", "edit", "replace", "sed", "delete", "move", "rename", "create")
+
+
+def from_agy(payload: dict) -> dict:
+    """An Antigravity CLI PreToolUse payload re-told in the Claude hook shape
+    `evaluate` reads: {"tool_name", "tool_input", "cwd"}. A tool this table
+    does not know keeps its own name and is judged by its arguments: a path
+    argument is still checked against the credentials file, and against the
+    write rule too when its name says it writes."""
+    call = payload.get("toolCall")
+    if not isinstance(call, dict):
+        return {}
+    name = str(call.get("name") or "")
+    args = call.get("args")
+    if not isinstance(args, dict):
+        args = {}
+    cwd = str(args.get("Cwd") or payload.get("cwd") or "")
+    tool = _AGY_TOOLS.get(name)
+    if tool == "Bash":
+        return {"tool_name": "Bash", "tool_input": {"command": str(args.get("CommandLine") or "")}, "cwd": cwd}
+    target = next((args[k] for k in _AGY_PATH_KEYS if isinstance(args.get(k), str) and args[k]), None)
+    if tool is None:
+        tool = "Write" if any(w in name.lower() for w in _AGY_WRITE_WORDS) else (name or "?")
+    return {"tool_name": tool, "tool_input": {"file_path": target} if target else {}, "cwd": cwd}
 
 
 def end(run_id: int) -> None:
@@ -329,6 +403,9 @@ def decide(run_id: int, token: str, payload: dict) -> tuple[str, str]:
         if scope is None or scope.token != token:
             log.warning("Hook post for unknown/stale run %s; allowing", run_id)
             return "allow", ""
+        if "toolCall" in payload:
+            # The Antigravity CLI's shape (a Gemini run): judged by the same rules.
+            payload = from_agy(payload)
         verdict = evaluate(payload, scope.allowed)
         if verdict is None:
             return "allow", ""

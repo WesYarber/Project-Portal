@@ -1537,6 +1537,22 @@ def _live_logger(run_id: int, fresh: bool = True) -> agent_runner.EventCallback:
     return on_event
 
 
+def _gemini_guard_url(run_id: int, project: Optional[db.sqlite3.Row]) -> Optional[str]:
+    """Where a Gemini run's write guardrail posts, or None to run unguarded.
+
+    The same rule as `_guard_settings` for the one piece the Antigravity CLI
+    can carry: off when the setting is off, and the meta-project is exempt
+    because editing the portal is its job. Fails open - a bug here must never
+    stop a run starting."""
+    try:
+        if project is None or not hookguard.enabled() or project["slug"] == config.META_PROJECT_SLUG:
+            return None
+        return hookguard.begin_gemini(run_id, hookguard.family_workspaces(project))
+    except Exception:  # noqa: BLE001
+        log.exception("Could not build the Gemini guardrail for run %s", run_id)
+        return None
+
+
 def _guard_settings(run_id: int, project: Optional[db.sqlite3.Row]) -> Optional[str]:
     """The `--settings` JSON installing this run's hooks - the PreToolUse
     guardrail and/or the Stop-hook report nudge - or None to run unhooked.
@@ -1696,6 +1712,7 @@ async def run_project_task(
             # One agent per workspace, enforced by the kernel rather than by the
             # runs table. See app/worklock.py.
             lock_dir=workspace,
+            guard_url=_gemini_guard_url(run_id, project) if gemini.is_gemini(model) else None,
         )
     finally:
         hookguard.end(run_id)

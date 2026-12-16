@@ -1468,6 +1468,7 @@ async def run_claude(
     settings_json: Optional[str] = None,
     mcp_config: Optional[str] = None,
     lock_dir: Optional[Path] = None,
+    guard_url: Optional[str] = None,
 ) -> RunResult:
     """Run the agent, streaming its events to `on_event` as they happen.
 
@@ -1491,7 +1492,12 @@ async def run_claude(
             return RunResult(ok=False, result_text=why_not or "Google's Antigravity CLI is not installed.")
         # The Claude-only arguments (schema, hook settings, MCP config, resume,
         # max turns) have no counterpart here and are dropped - see
-        # docs/gemini.md for what a Gemini run goes without.
+        # docs/gemini.md for what a Gemini run goes without. The write
+        # guardrail is the exception: `guard_url` (hookguard.begin_gemini)
+        # reaches the hook through the environment, and the hook itself is
+        # the portal's plugin in the CLI's global config.
+        if guard_url:
+            gemini.ensure_guard_plugin()
         cmd = gemini_cmd
     else:
         cmd = build_cmd(
@@ -1534,7 +1540,7 @@ async def run_claude(
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
-            env=gemini.spawn_env(_extra_env()) if on_gemini else _extra_env(),
+            env=gemini.spawn_env(_extra_env(), guard_url) if on_gemini else _extra_env(),
             # The prompt goes in here rather than in argv - see build_cmd. The
             # CLI reads it to EOF, so the pipe must be closed once written or
             # the run hangs before it starts.

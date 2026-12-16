@@ -35,6 +35,7 @@ healthy run.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -90,9 +91,21 @@ def _post_patiently(url: str, raw: str, budget_sec: float):
             time.sleep(RETRY_INTERVAL_SEC)
 
 
+# `--agy` in place of a URL: run as the Antigravity CLI's PreToolUse hook
+# (a Gemini run). The CLI takes no hooks per session, so this command sits in a
+# portal-owned plugin in its global config and the run's URL arrives in the
+# environment instead; with none set it is somebody's own `agy` session and is
+# let through untouched. Its answer is the CLI's flat {"decision", "reason"}.
+AGY_FLAG = "--agy"
+AGY_URL_ENV = "PORTAL_GUARD_URL"
+
+
 def main() -> int:
     try:
-        url = sys.argv[1]
+        agy = sys.argv[1] == AGY_FLAG
+        url = os.environ.get(AGY_URL_ENV, "") if agy else sys.argv[1]
+        if not url:
+            return 0
         raw = sys.stdin.read()
         answer = _post_patiently(url, raw, POST_RETRY_SEC)
         # A hold: keep asking at the address given until the answer changes.
@@ -108,6 +121,11 @@ def main() -> int:
         # Generic protocol: when the portal hands back a ready-made hook
         # response (the Stop endpoint does), print it verbatim - the portal
         # owns the shape, the relay stays a dumb pipe.
+        if agy:
+            if answer.get("decision") == "deny":
+                reason = str(answer.get("reason") or "Denied by the portal guardrail")
+                print(json.dumps({"decision": "deny", "reason": reason}))
+            return 0
         out = answer.get("hook_output")
         if isinstance(out, dict) and out:
             print(json.dumps(out))
